@@ -135,7 +135,7 @@ async fn wait_for_shutdown_signal() {
 /// The return value only reports failures under `@once`, where it becomes the
 /// exit code. A long-running `@every` schedule deliberately survives a failed
 /// cycle — the next cycle retries — so failures there are left in the log and
-/// this returns true unless the schedule itself could not run.
+/// this returns true after shutdown.
 #[allow(clippy::too_many_arguments)]
 async fn run_schedule(
     config: &AppConfig,
@@ -148,7 +148,7 @@ async fn run_schedule(
 ) -> bool {
     let mut noop_reported = HashSet::new();
 
-    if matches!(config.update_cron, CronSchedule::Once) {
+    let CronSchedule::Every(interval) = config.update_cron else {
         return updater::update_once(
             config,
             handle,
@@ -159,12 +159,8 @@ async fn run_schedule(
             range_client,
         )
         .await;
-    }
+    };
 
-    let interval = config
-        .update_cron
-        .next_duration()
-        .unwrap_or(Duration::from_secs(300));
     ppfmt.infof(&format!(
         "Started ipflare, updating every {}",
         describe_duration(interval)

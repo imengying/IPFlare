@@ -2,6 +2,7 @@
 name = "ipflare"
 version = "0.0.1"
 edition = "2024"
+rust-version = "1.100.1"
 description = "Update Cloudflare DNS records and WAF lists from a dynamic IP address"
 license = "GPL-3.0"
 repository = "https://github.com/imengying/IPFlare"

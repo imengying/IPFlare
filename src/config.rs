@@ -70,13 +70,6 @@ impl CronSchedule {
             CronSchedule::Once => "@once".to_string(),
         }
     }
-
-    pub fn next_duration(&self) -> Option<Duration> {
-        match self {
-            CronSchedule::Every(duration) => Some(*duration),
-            CronSchedule::Once => None,
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]

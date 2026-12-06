@@ -70,9 +70,13 @@ IPv4 默认启用，IPv6 默认关闭。关闭某个地址族后，也会同时�
 - macOS Apple Silicon
 - Windows x86_64
 
-从源码构建：
+从源码构建需要 Rust 1.100.1 或更新版本。项目通过 `rust-toolchain.toml`
+选择 stable 工具链，Release CI 每次构建都会安装最新 stable。
+
+使用 rustup 时，先更新工具链再编译：
 
 ```bash
+rustup update stable
 cargo build --release --locked
 ```
 
@@ -171,10 +175,16 @@ Bark 使用设备 Key 推送：
 `bark.server` 默认 `https://api.day.app`，自建服务时改成自己的地址；
 `group` 可省略，用于在 Bark 中归档分组。
 
-只在地址真正变化时发送通知，例如 `已更新 home.example.com: 1.2.3.4 ->
-5.6.7.8`。Telegram 的首行带实例名摘要，配置 `name` 后形如
-`【名称】ipflare 更新成功`；Bark 使用标题和正文两个字段，摘要作为标题，
-避免被系统折叠。
+只在地址真正变化时发送通知，例如：
+
+```text
+IP已更新
+域名：home.example.com
+1.2.3.4 -> 5.6.7.8
+```
+
+Telegram 的首行带实例名摘要，配置 `name` 后形如 `【名称】IP已更新`；
+Bark 使用标题和正文两个字段，摘要作为标题，避免被系统折叠。
 
 以下情况都不发送通知：地址没变（包括只改了 `proxied`、`ttl` 或
 `record_comment` 而重写记录的情况）、检测失败、更新失败。运行问题只写入

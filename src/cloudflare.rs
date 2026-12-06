@@ -439,6 +439,12 @@ impl CloudflareHandle {
         }
     }
 
+    fn is_managed_waf_item(&self, item: &WAFListItem) -> bool {
+        self.managed_waf_comment_regex
+            .as_ref()
+            .is_none_or(|regex| regex.is_match(item.comment.as_deref().unwrap_or("")))
+    }
+
     pub async fn create_record(
         &self,
         zone_id: &str,
@@ -525,85 +531,66 @@ impl CloudflareHandle {
             };
         }
 
-        let mut used_record_ids = Vec::new();
+        let mut used_record_ids = HashSet::new();
         let mut any_change = false;
         let mut success = true;
 
         for ip in ips {
             let ip_str = ip.to_string();
 
-            let matching = managed
+            let record = managed
                 .iter()
-                .find(|r| r.content == ip_str && !used_record_ids.contains(&&r.id));
+                .copied()
+                .find(|r| r.content == ip_str && !used_record_ids.contains(r.id.as_str()))
+                .or_else(|| {
+                    managed
+                        .iter()
+                        .copied()
+                        .find(|r| !used_record_ids.contains(r.id.as_str()))
+                });
 
-            if let Some(record) = matching {
-                used_record_ids.push(&record.id);
+            if let Some(record) = record {
+                used_record_ids.insert(record.id.as_str());
                 let needs_update = record.proxied != Some(proxied)
                     || (ttl != Ttl::AUTO && record.ttl != Some(ttl.seconds()))
                     || (comment.is_some() && record.comment.as_deref() != comment);
-
-                if needs_update {
-                    any_change = true;
-                    let payload = DnsRecordPayload {
-                        record_type: record_type.to_string(),
-                        name: fqdn.to_string(),
-                        content: ip_str.clone(),
-                        proxied,
-                        ttl: ttl.seconds(),
-                        comment: comment.map(|s| s.to_string()),
-                    };
-                    if dry_run {
-                        ppfmt.infof(&format!("[DRY RUN] Would update record {fqdn} -> {ip_str}"));
-                    } else {
-                        ppfmt.infof(&format!("Updating record {fqdn} -> {ip_str}"));
-                        success &= self
-                            .update_record(zone_id, &record.id, &payload, ppfmt)
-                            .await
-                            .is_some();
-                    }
-                } else {
-                    // Caller handles "up to date" logging based on SetResult::Noop
+                if record.content == ip_str && !needs_update {
+                    continue;
                 }
+            }
+
+            any_change = true;
+            let payload = DnsRecordPayload {
+                record_type: record_type.to_string(),
+                name: fqdn.to_string(),
+                content: ip_str.clone(),
+                proxied,
+                ttl: ttl.seconds(),
+                comment: comment.map(str::to_string),
+            };
+
+            if let Some(record) = record {
+                if dry_run {
+                    ppfmt.infof(&format!("[DRY RUN] Would update record {fqdn} -> {ip_str}"));
+                } else {
+                    ppfmt.infof(&format!("Updating record {fqdn} -> {ip_str}"));
+                    success &= self
+                        .update_record(zone_id, &record.id, &payload, ppfmt)
+                        .await
+                        .is_some();
+                }
+            } else if dry_run {
+                ppfmt.infof(&format!(
+                    "[DRY RUN] Would add new record {fqdn} -> {ip_str}"
+                ));
             } else {
-                let reusable = managed.iter().find(|r| !used_record_ids.contains(&&r.id));
-
-                let payload = DnsRecordPayload {
-                    record_type: record_type.to_string(),
-                    name: fqdn.to_string(),
-                    content: ip_str.clone(),
-                    proxied,
-                    ttl: ttl.seconds(),
-                    comment: comment.map(|s| s.to_string()),
-                };
-
-                if let Some(record) = reusable {
-                    used_record_ids.push(&record.id);
-                    any_change = true;
-                    if dry_run {
-                        ppfmt.infof(&format!("[DRY RUN] Would update record {fqdn} -> {ip_str}"));
-                    } else {
-                        ppfmt.infof(&format!("Updating record {fqdn} -> {ip_str}"));
-                        success &= self
-                            .update_record(zone_id, &record.id, &payload, ppfmt)
-                            .await
-                            .is_some();
-                    }
-                } else {
-                    any_change = true;
-                    if dry_run {
-                        ppfmt.infof(&format!(
-                            "[DRY RUN] Would add new record {fqdn} -> {ip_str}"
-                        ));
-                    } else {
-                        ppfmt.infof(&format!("Adding new record {fqdn} -> {ip_str}"));
-                        success &= self.create_record(zone_id, &payload, ppfmt).await.is_some();
-                    }
-                }
+                ppfmt.infof(&format!("Adding new record {fqdn} -> {ip_str}"));
+                success &= self.create_record(zone_id, &payload, ppfmt).await.is_some();
             }
         }
 
         for record in &managed {
-            if !used_record_ids.contains(&&record.id) {
+            if !used_record_ids.contains(record.id.as_str()) {
                 any_change = true;
                 if dry_run {
                     ppfmt.infof(&format!(
@@ -802,13 +789,7 @@ impl CloudflareHandle {
 
         let managed_items: Vec<&WAFListItem> = existing_items
             .iter()
-            .filter(|item| match &self.managed_waf_comment_regex {
-                Some(regex) => {
-                    let c = item.comment.as_deref().unwrap_or("");
-                    regex.is_match(c)
-                }
-                None => true,
-            })
+            .filter(|item| self.is_managed_waf_item(item))
             .collect();
         let previous: Vec<String> = managed_items
             .iter()
@@ -869,11 +850,9 @@ impl CloudflareHandle {
 
         let mut target = BTreeMap::new();
         for item in &existing_items {
-            let managed = match &self.managed_waf_comment_regex {
-                Some(regex) => regex.is_match(item.comment.as_deref().unwrap_or("")),
-                None => true,
-            };
-            if !managed && let Some(ip) = &item.ip {
+            if !self.is_managed_waf_item(item)
+                && let Some(ip) = &item.ip
+            {
                 target.insert(ip.clone(), item.comment.clone());
             }
         }
@@ -1436,6 +1415,47 @@ mod tests {
             )
             .await;
         assert!(matches!(result, SetResult::Updated(previous) if previous == ["9.9.9.9"]));
+    }
+
+    #[tokio::test]
+    async fn set_ips_preserves_existing_records_when_update_fails() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/zones/z1/dns_records"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![
+                    dns_record_json("r1", "a.example.com", "9.9.9.9", None),
+                    dns_record_json("r2", "a.example.com", "8.8.8.8", None),
+                ])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/zones/z1/dns_records/r1"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let result = handle(&server.uri())
+            .set_ips(
+                "z1",
+                "a.example.com",
+                "A",
+                &["1.1.1.1".parse().unwrap()],
+                false,
+                Ttl::AUTO,
+                None,
+                false,
+                &pp(),
+            )
+            .await;
+        assert_eq!(result, SetResult::Failed);
     }
 
     // --- set_ips: extra records -> deletes extras ---
@@ -2133,6 +2153,57 @@ mod tests {
             )
             .await;
         assert!(matches!(result, SetResult::Updated(_)));
+    }
+
+    #[tokio::test]
+    async fn set_waf_list_preserves_unmanaged_items() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acct1/rules/lists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": [{ "id": "wl-1", "name": "mylist" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acct1/rules/lists/wl-1/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": [
+                    { "ip": "10.0.0.1", "comment": "managed" },
+                    { "ip": "10.0.0.2", "comment": "someone else" },
+                    { "ip": "10.0.0.3", "comment": null }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        mock_waf_replace(&server, "acct1", "wl-1").await;
+
+        let mut h = handle(&server.uri());
+        h.managed_waf_comment_regex = Some(regex_lite::Regex::new("^managed$").unwrap());
+        let result = h
+            .set_waf_list(
+                &WAFList::new("acct1", "mylist").unwrap(),
+                &["10.0.0.4".parse().unwrap()],
+                Some("managed"),
+                false,
+                &pp(),
+            )
+            .await;
+        assert_eq!(result, SetResult::Updated(vec!["10.0.0.1".to_string()]));
+
+        let requests = server.received_requests().await.unwrap();
+        let replacement = requests
+            .iter()
+            .find(|request| request.method.as_str() == "PUT")
+            .unwrap();
+        assert_eq!(
+            replacement.body_json::<serde_json::Value>().unwrap(),
+            serde_json::json!([
+                { "ip": "10.0.0.2", "comment": "someone else" },
+                { "ip": "10.0.0.3", "comment": null },
+                { "ip": "10.0.0.4", "comment": "managed" }
+            ])
+        );
     }
 
     #[tokio::test]

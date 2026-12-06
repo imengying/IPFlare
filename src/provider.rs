@@ -141,7 +141,7 @@ impl ProviderType {
     /// Network providers build their own family-pinned client rather than taking
     /// a shared one, because the address they report depends on which family the
     /// connection used. See [`build_split_client`].
-    pub async fn detect_ips(&self, ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Vec<IpAddr> {
+    async fn detect_ips(&self, ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Vec<IpAddr> {
         match self {
             ProviderType::CloudflareTrace => detect_cloudflare_trace(ip_type, timeout, ppfmt).await,
             ProviderType::CloudflareDOH => detect_cloudflare_doh(ip_type, timeout, ppfmt).await,
@@ -152,7 +152,7 @@ impl ProviderType {
                 detect_stable_local_iface(interface, ip_type, ppfmt)
             }
             ProviderType::CustomURL { url } => {
-                detect_custom_url(url, ip_type, timeout, ppfmt).await
+                detect_plain_text_ip(url, "custom URL", ip_type, timeout, ppfmt).await
             }
             ProviderType::Literal { ips } => filter_ips_by_type(ips, ip_type),
             ProviderType::None => Vec::new(),
@@ -184,13 +184,8 @@ const CF_TRACE_PRIMARY: &str = "https://cloudflare.com/cdn-cgi/trace";
 /// intercepted (e.g. Cloudflare WARP/Zero Trust).
 const CF_TRACE_FALLBACK: &str = "https://api.cloudflare.com/cdn-cgi/trace";
 
-pub fn parse_trace_ip(body: &str) -> Option<String> {
-    for line in body.lines() {
-        if let Some(ip) = line.strip_prefix("ip=") {
-            return Some(ip.to_string());
-        }
-    }
-    None
+fn parse_trace_ip(body: &str) -> Option<&str> {
+    body.lines().find_map(|line| line.strip_prefix("ip="))
 }
 
 async fn fetch_trace_ip(client: &Client, url: &str, timeout: Duration) -> Option<IpAddr> {
@@ -241,7 +236,7 @@ impl Resolve for FilteredResolver {
 /// Every network-based provider needs this: an echo endpoint reports whichever
 /// family the connection actually used, so a dual-stack hostname on a shared
 /// client can answer an IPv6 query with an IPv4 address.
-pub fn build_split_client(ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Client {
+fn build_split_client(ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Client {
     let client_builder = Client::builder()
         .dns_resolver(FilteredResolver { ip_type })
         .timeout(timeout);
@@ -330,7 +325,7 @@ async fn detect_cloudflare_doh(ip_type: IpType, timeout: Duration, ppfmt: &PP) -
 fn build_dns_query(name: &[u8], qtype: u16, qclass: u16) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
     // Header
-    let id: u16 = rand_u16();
+    let id: u16 = rand::random();
     buf.extend_from_slice(&id.to_be_bytes()); // Transaction ID
     buf.extend_from_slice(&[0x01, 0x00]); // Flags: standard query, RD=1
     buf.extend_from_slice(&[0x00, 0x01]); // Questions: 1
@@ -416,40 +411,17 @@ fn skip_dns_name(data: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-fn rand_u16() -> u16 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    RandomState::new().build_hasher().finish() as u16
-}
-
 // --- Ipify ---
 
 async fn detect_ipify(ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Vec<IpAddr> {
     // api4/api6 are already single-family hostnames, so the split client is
     // belt-and-braces here; it keeps every network provider on one code path.
-    let client = build_split_client(ip_type, timeout, ppfmt);
     let url = match ip_type {
         IpType::V4 => "https://api4.ipify.org",
         IpType::V6 => "https://api6.ipify.org",
     };
 
-    match client.get(url).timeout(timeout).send().await {
-        Ok(resp) => {
-            if let Ok(body) = resp.text().await
-                && let Ok(ip) = body.trim().parse::<IpAddr>()
-                && validate_detected_ip(&ip, ip_type, ppfmt)
-            {
-                return vec![ip];
-            }
-        }
-        Err(e) => {
-            ppfmt.warningf(&format!(
-                "{} not detected via ipify: {e}",
-                ip_type.describe()
-            ));
-        }
-    }
-    Vec::new()
+    detect_plain_text_ip(url, "ipify", ip_type, timeout, ppfmt).await
 }
 
 // --- Local (auto) ---
@@ -625,10 +597,11 @@ fn parse_if_inet6_line(line: &str) -> Option<IfInet6Address> {
     })
 }
 
-// --- Custom URL ---
+// --- Plain text HTTP providers ---
 
-async fn detect_custom_url(
+async fn detect_plain_text_ip(
     url: &str,
+    source: &str,
     ip_type: IpType,
     timeout: Duration,
     ppfmt: &PP,
@@ -647,7 +620,7 @@ async fn detect_custom_url(
         }
         Err(e) => {
             ppfmt.warningf(&format!(
-                "{} not detected via custom URL: {e}",
+                "{} not detected via {source}: {e}",
                 ip_type.describe()
             ));
         }
@@ -744,7 +717,7 @@ mod tests {
     #[test]
     fn test_parse_trace_ip() {
         let body = "fl=1f1\nh=1.1.1.1\nip=203.0.113.42\nts=1234567890\nvisit_scheme=https\n";
-        assert_eq!(parse_trace_ip(body), Some("203.0.113.42".to_string()));
+        assert_eq!(parse_trace_ip(body), Some("203.0.113.42"));
     }
 
     #[test]
@@ -1095,9 +1068,9 @@ mod tests {
         let ppfmt = PP::default_pp();
         let timeout = Duration::from_secs(5);
 
-        // detect_ipify uses hardcoded URLs, so we test via detect_custom_url instead
-        // which uses the same logic
-        let result = detect_custom_url(&server.uri(), IpType::V4, timeout, &ppfmt).await;
+        // Exercise the same implementation as ipify against a local endpoint.
+        let result =
+            detect_plain_text_ip(&server.uri(), "ipify", IpType::V4, timeout, &ppfmt).await;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0], "93.184.216.34".parse::<IpAddr>().unwrap());
     }
@@ -1115,12 +1088,13 @@ mod tests {
         let ppfmt = PP::default_pp();
         let timeout = Duration::from_secs(5);
 
-        let result = detect_custom_url(&server.uri(), IpType::V6, timeout, &ppfmt).await;
+        let result =
+            detect_plain_text_ip(&server.uri(), "ipify", IpType::V6, timeout, &ppfmt).await;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0], "2606:4700:4700::1111".parse::<IpAddr>().unwrap());
     }
 
-    // ---- detect_custom_url with wiremock ----
+    // ---- Custom URL providers with wiremock ----
 
     #[tokio::test]
     async fn test_detect_custom_url_success() {
@@ -1136,7 +1110,9 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let url = format!("{}/my-ip", server.uri());
 
-        let result = detect_custom_url(&url, IpType::V4, timeout, &ppfmt).await;
+        let result = ProviderType::CustomURL { url }
+            .detect_ips(IpType::V4, timeout, &ppfmt)
+            .await;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0], "93.184.216.34".parse::<IpAddr>().unwrap());
     }
@@ -1156,7 +1132,9 @@ mod tests {
         let url = format!("{}/my-ip", server.uri());
 
         // 93.184.216.34 is IPv4 but we ask for V6 -> empty
-        let result = detect_custom_url(&url, IpType::V6, timeout, &ppfmt).await;
+        let result = ProviderType::CustomURL { url }
+            .detect_ips(IpType::V6, timeout, &ppfmt)
+            .await;
         assert!(result.is_empty());
     }
 
@@ -1276,7 +1254,9 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let url = format!("{}/my-ip", server.uri());
 
-        let result = detect_custom_url(&url, IpType::V4, timeout, &ppfmt).await;
+        let result = ProviderType::CustomURL { url }
+            .detect_ips(IpType::V4, timeout, &ppfmt)
+            .await;
         assert!(result.is_empty());
     }
 

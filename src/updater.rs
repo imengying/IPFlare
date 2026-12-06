@@ -25,7 +25,6 @@ pub async fn update_once(
 ) -> bool {
     let mut all_ok = true;
     let mut messages: Vec<String> = Vec::new();
-    let mut notify = false;
 
     // Detect IPs for each provider. Types in `detection_failed` had a
     // transient detection error: the real IP is unknown, so their DNS
@@ -112,7 +111,7 @@ pub async fn update_once(
         .any(|ip_type| detected_ips.get(ip_type).is_none_or(|ips| ips.is_empty()));
 
     for (ip_type, domains) in &config.domains {
-        let ips = detected_ips.get(ip_type).cloned().unwrap_or_default();
+        let ips = detected_ips.get(ip_type).map(Vec::as_slice).unwrap_or(&[]);
 
         if ips.is_empty() {
             // Transient detection failure: the real IP is unknown, so never
@@ -147,7 +146,7 @@ pub async fn update_once(
                     &config.zone_id,
                     domain_str,
                     record_type,
-                    &ips,
+                    ips,
                     config.proxied,
                     config.ttl,
                     config.record_comment.as_deref(),
@@ -165,20 +164,18 @@ pub async fn update_once(
                     // Updated with an unchanged address set; that is not worth
                     // notifying about.
                     if addresses_changed(&previous, &ip_strs) {
-                        notify = true;
                         if ips.is_empty() {
                             let reason = format!("未检测到 {} 地址", ip_type.describe());
-                            let text = if previous.is_empty() {
-                                format!("已删除 {domain_str} 的 DNS 记录（{reason}）")
-                            } else {
-                                format!(
-                                    "已删除 {domain_str} 的 DNS 记录（原地址 {}，{reason}）",
-                                    previous.join(", ")
-                                )
-                            };
-                            messages.push(text);
+                            messages.push(format!(
+                                "域名：{domain_str}\n已删除 DNS 记录（原地址 {}，{reason}）",
+                                previous.join(", ")
+                            ));
                         } else {
-                            messages.push(set_change_message(domain_str, &previous, &ip_strs));
+                            messages.push(set_change_message(
+                                &format!("域名：{domain_str}"),
+                                &previous,
+                                &ip_strs,
+                            ));
                         }
                     }
                 }
@@ -201,6 +198,7 @@ pub async fn update_once(
     // while any family lacks a usable IP would silently strip that family's
     // IPs from the list. Transient failures always preserve the list; a
     // definitive absence preserves it too unless delete_on_failure is set.
+    let all_ips: Vec<IpAddr> = detected_ips.values().flatten().copied().collect();
     for waf_list in &config.waf_lists {
         if !detection_failed.is_empty() {
             ppfmt.warningf(&format!(
@@ -209,8 +207,6 @@ pub async fn update_once(
             ));
             continue;
         }
-
-        let all_ips: Vec<IpAddr> = detected_ips.values().flatten().copied().collect();
 
         if !config.delete_on_failure && any_degraded {
             ppfmt.warningf(&format!(
@@ -250,9 +246,8 @@ pub async fn update_once(
                 // Same as the DNS path: a comment-only rewrite leaves the
                 // address set alone and must not notify.
                 if addresses_changed(&previous, &all_ip_strs) {
-                    notify = true;
                     messages.push(set_change_message(
-                        &format!("WAF 列表 {}", waf_list.list_name),
+                        &format!("WAF 列表：{}", waf_list.list_name),
                         &previous,
                         &all_ip_strs,
                     ));
@@ -274,7 +269,7 @@ pub async fn update_once(
     // Notify only about content changes (an IP change rippling into records
     // or lists). Operational problems stay in the logs, and dry run changes
     // nothing, so it never notifies either.
-    if notify && !config.dry_run {
+    if !config.dry_run {
         notifier.send(&messages, ppfmt).await;
     }
 
@@ -292,17 +287,17 @@ fn addresses_changed(previous: &[String], current: &[String]) -> bool {
     old != new
 }
 
-/// Compose the notification line for a managed address set that changed.
+/// Compose a labeled target and its address change for a notification.
 /// Only called when [`addresses_changed`] is true.
 fn set_change_message(target: &str, previous: &[String], current: &[String]) -> String {
     if current.is_empty() {
-        return format!("已清空 {target}（原地址 {}）", previous.join(", "));
+        return format!("{target}\n已清空（原地址 {}）", previous.join(", "));
     }
     let new = current.join(", ");
     if previous.is_empty() {
-        return format!("已添加 {target} -> {new}");
+        return format!("{target}\n已添加：{new}");
     }
-    format!("已更新 {target}: {} -> {}", previous.join(", "), new)
+    format!("{target}\n{} -> {new}", previous.join(", "))
 }
 
 /// Delete records and WAF entries when the process stops.
@@ -1869,24 +1864,24 @@ mod tests {
         assert!(ok, "Should succeed with both detections");
     }
 
-    /// set_change_message covers the four shapes a managed-set change takes.
+    /// A managed address set can be added, updated, or cleared.
     #[test]
-    fn set_change_message_covers_add_update_keep_and_clear() {
+    fn set_change_message_covers_add_update_and_clear() {
         assert_eq!(
-            set_change_message("a.example.com", &[], &["1.2.3.4".to_string()]),
-            "已添加 a.example.com -> 1.2.3.4"
+            set_change_message("域名：a.example.com", &[], &["1.2.3.4".to_string()]),
+            "域名：a.example.com\n已添加：1.2.3.4"
         );
         assert_eq!(
             set_change_message(
-                "a.example.com",
+                "域名：a.example.com",
                 &["1.2.3.4".to_string()],
                 &["5.6.7.8".to_string()]
             ),
-            "已更新 a.example.com: 1.2.3.4 -> 5.6.7.8"
+            "域名：a.example.com\n1.2.3.4 -> 5.6.7.8"
         );
         assert_eq!(
-            set_change_message("WAF 列表 my_list", &["1.2.3.4".to_string()], &[]),
-            "已清空 WAF 列表 my_list（原地址 1.2.3.4）"
+            set_change_message("WAF 列表：my_list", &["1.2.3.4".to_string()], &[]),
+            "WAF 列表：my_list\n已清空（原地址 1.2.3.4）"
         );
     }
 

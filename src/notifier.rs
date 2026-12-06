@@ -64,8 +64,8 @@ impl Notifier {
 
     fn summary(&self) -> String {
         match &self.name {
-            Some(name) => format!("【{name}】ipflare 更新成功"),
-            None => "ipflare 更新成功".to_string(),
+            Some(name) => format!("【{name}】IP已更新"),
+            None => "IP已更新".to_string(),
         }
     }
 }
@@ -179,10 +179,10 @@ mod tests {
         let notifier = Notifier::new(None);
         assert_eq!(
             notifier.render(&[
-                "updated example.com".to_string(),
-                "updated example.net".to_string(),
+                "域名：example.com\n1.2.3.4 -> 5.6.7.8".to_string(),
+                "域名：example.net\n1.2.3.4 -> 5.6.7.8".to_string(),
             ]),
-            "ipflare 更新成功\nupdated example.com\nupdated example.net"
+            "IP已更新\n域名：example.com\n1.2.3.4 -> 5.6.7.8\n域名：example.net\n1.2.3.4 -> 5.6.7.8"
         );
     }
 
@@ -256,7 +256,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/bottest-token/sendMessage"))
             .and(body_partial_json(serde_json::json!({
-                "text": "【home】ipflare 更新成功\nupdated example.com"
+                "text": "【home】IP已更新\n域名：example.com\n1.2.3.4 -> 5.6.7.8"
             })))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
@@ -268,7 +268,10 @@ mod tests {
         );
 
         notifier
-            .send(&["updated example.com".to_string()], &PP::new(true))
+            .send(
+                &["域名：example.com\n1.2.3.4 -> 5.6.7.8".to_string()],
+                &PP::new(true),
+            )
             .await;
     }
 
@@ -280,8 +283,8 @@ mod tests {
             .and(path("/push"))
             .and(body_partial_json(serde_json::json!({
                 "device_key": "test-key",
-                "title": "【home】ipflare 更新成功",
-                "body": "updated example.com"
+                "title": "【home】IP已更新",
+                "body": "域名：example.com\n1.2.3.4 -> 5.6.7.8"
             })))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
@@ -292,7 +295,10 @@ mod tests {
             .with_bark(BarkNotifier::new("test-key", &server.uri(), None).unwrap());
 
         notifier
-            .send(&["updated example.com".to_string()], &PP::new(true))
+            .send(
+                &["域名：example.com\n1.2.3.4 -> 5.6.7.8".to_string()],
+                &PP::new(true),
+            )
             .await;
     }
 

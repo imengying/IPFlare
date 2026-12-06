@@ -66,9 +66,12 @@ for:
 - macOS Apple Silicon
 - Windows x86_64
 
-To build from source:
+Building from source requires Rust 1.100.1 or newer. The project selects the
+stable toolchain through `rust-toolchain.toml`, and release CI installs the latest
+stable toolchain for each build. When using rustup, update it before building:
 
 ```bash
+rustup update stable
 cargo build --release --locked
 ```
 
@@ -173,9 +176,16 @@ Bark pushes to a device key:
 for a self-hosted server. `group` is optional and files the push under a
 category in Bark.
 
-Notifications are sent only when the addresses actually change, for example
-`已更新 home.example.com: 1.2.3.4 -> 5.6.7.8`. Telegram carries the instance
-summary as the first line, prefixed with the instance name when `name` is set.
+Notifications are sent only when the addresses actually change, for example:
+
+```text
+IP已更新
+域名：home.example.com
+1.2.3.4 -> 5.6.7.8
+```
+
+Telegram carries the summary as the first line, prefixed with the instance name
+when `name` is set, such as `【home】IP已更新`.
 Bark uses separate title and body fields, so the summary becomes the title and
 is not collapsed into the body by the system.
 
