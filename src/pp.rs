@@ -38,6 +38,19 @@ impl PP {
     }
 }
 
+/// Flatten newlines and cap character length so untrusted HTTP bodies stay on
+/// one readable log line.
+pub(crate) fn truncate_for_log(value: &str, max_chars: usize) -> String {
+    let single_line = value.replace(['\r', '\n'], " ");
+    let mut chars = single_line.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

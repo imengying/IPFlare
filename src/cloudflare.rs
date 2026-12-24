@@ -1,7 +1,7 @@
 use crate::pp::PP;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
@@ -206,7 +206,24 @@ pub struct WAFListItem {
 #[derive(Debug, Serialize)]
 pub struct WAFListCreateItem {
     pub ip: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+}
+
+fn normalized_comment(comment: Option<&str>) -> Option<&str> {
+    comment.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn ip_matches(content: &str, ip: &IpAddr) -> bool {
+    content.trim().parse::<IpAddr>().ok() == Some(*ip)
+}
+
+pub(crate) fn canonical_ip_key(value: &str) -> String {
+    let trimmed = value.trim();
+    trimmed
+        .parse::<IpAddr>()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -531,6 +548,8 @@ impl CloudflareHandle {
             };
         }
 
+        let effective_ttl = if proxied { Ttl::AUTO } else { ttl };
+        let comment = normalized_comment(comment);
         let mut used_record_ids = HashSet::new();
         let mut any_change = false;
         let mut success = true;
@@ -541,7 +560,7 @@ impl CloudflareHandle {
             let record = managed
                 .iter()
                 .copied()
-                .find(|r| r.content == ip_str && !used_record_ids.contains(r.id.as_str()))
+                .find(|r| ip_matches(&r.content, ip) && !used_record_ids.contains(r.id.as_str()))
                 .or_else(|| {
                     managed
                         .iter()
@@ -552,9 +571,10 @@ impl CloudflareHandle {
             if let Some(record) = record {
                 used_record_ids.insert(record.id.as_str());
                 let needs_update = record.proxied != Some(proxied)
-                    || (ttl != Ttl::AUTO && record.ttl != Some(ttl.seconds()))
-                    || (comment.is_some() && record.comment.as_deref() != comment);
-                if record.content == ip_str && !needs_update {
+                    || record.ttl != Some(effective_ttl.seconds())
+                    || (comment.is_some()
+                        && normalized_comment(record.comment.as_deref()) != comment);
+                if ip_matches(&record.content, ip) && !needs_update {
                     continue;
                 }
             }
@@ -565,7 +585,7 @@ impl CloudflareHandle {
                 name: fqdn.to_string(),
                 content: ip_str.clone(),
                 proxied,
-                ttl: ttl.seconds(),
+                ttl: effective_ttl.seconds(),
                 comment: comment.map(str::to_string),
             };
 
@@ -787,28 +807,50 @@ impl CloudflareHandle {
             return SetResult::Failed;
         };
 
+        let comment = normalized_comment(comment);
         let managed_items: Vec<&WAFListItem> = existing_items
             .iter()
             .filter(|item| self.is_managed_waf_item(item))
             .collect();
         let previous: Vec<String> = managed_items
             .iter()
-            .filter_map(|item| item.ip.clone())
+            .filter_map(|item| item.ip.as_deref().map(canonical_ip_key))
             .collect();
 
-        let desired_ips: HashSet<String> = ips.iter().map(|ip| ip.to_string()).collect();
-        let existing_ips: HashSet<String> = managed_items
+        let unmanaged_keys: HashSet<String> = existing_items
             .iter()
-            .filter_map(|item| item.ip.clone())
+            .filter(|item| !self.is_managed_waf_item(item))
+            .filter_map(|item| item.ip.as_deref().map(canonical_ip_key))
+            .collect();
+
+        let mut desired_ips = BTreeSet::new();
+        for ip in ips {
+            let key = ip.to_string();
+            if unmanaged_keys.contains(&key) {
+                ppfmt.warningf(&format!(
+                    "IP {key} is already present in WAF list {} as an unmanaged item; preserving existing entry",
+                    waf_list.describe()
+                ));
+                continue;
+            }
+            desired_ips.insert(key);
+        }
+
+        let existing_ips: BTreeSet<String> = managed_items
+            .iter()
+            .filter_map(|item| item.ip.as_deref().map(canonical_ip_key))
             .collect();
 
         let to_add: Vec<&String> = desired_ips.difference(&existing_ips).collect();
         let ips_to_remove: Vec<&String> = existing_ips.difference(&desired_ips).collect();
-        let comments_match = managed_items.iter().all(|item| {
-            item.ip
-                .as_ref()
-                .is_none_or(|ip| !desired_ips.contains(ip) || item.comment.as_deref() == comment)
-        });
+        let comments_match = comment.is_none()
+            || managed_items.iter().all(|item| {
+                item.ip.as_deref().is_none_or(|ip| {
+                    let key = canonical_ip_key(ip);
+                    !desired_ips.contains(&key)
+                        || normalized_comment(item.comment.as_deref()) == comment
+                })
+            });
 
         if to_add.is_empty() && ips_to_remove.is_empty() && comments_match {
             // Caller handles "up to date" logging based on SetResult::Noop
@@ -853,7 +895,8 @@ impl CloudflareHandle {
             if !self.is_managed_waf_item(item)
                 && let Some(ip) = &item.ip
             {
-                target.insert(ip.clone(), item.comment.clone());
+                let item_comment = normalized_comment(item.comment.as_deref()).map(str::to_string);
+                target.insert(ip.clone(), item_comment);
             }
         }
         for ip in &desired_ips {
@@ -1032,20 +1075,9 @@ mod tests {
     }
 
     fn handle_with_regex(base_url: &str, pattern: &str) -> CloudflareHandle {
-        crate::init_crypto();
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .no_proxy()
-            .build()
-            .expect("Failed to build HTTP client");
-        CloudflareHandle {
-            client,
-            base_url: base_url.to_string(),
-            auth: test_auth(),
-            operation_timeout: Duration::from_secs(10),
-            managed_comment_regex: Some(regex_lite::Regex::new(pattern).unwrap()),
-            managed_waf_comment_regex: None,
-        }
+        let mut cf = handle(base_url);
+        cf.managed_comment_regex = Some(regex_lite::Regex::new(pattern).unwrap());
+        cf
     }
 
     async fn mock_waf_replace(server: &MockServer, account_id: &str, list_id: &str) {
@@ -1112,11 +1144,11 @@ mod tests {
         })
     }
 
-    fn dns_list_response(records: Vec<serde_json::Value>) -> serde_json::Value {
+    fn dns_list_response(records: &[serde_json::Value]) -> serde_json::Value {
         serde_json::json!({ "result": records })
     }
 
-    fn dns_single_response(record: serde_json::Value) -> serde_json::Value {
+    fn dns_single_response(record: &serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "result": record })
     }
 
@@ -1125,7 +1157,7 @@ mod tests {
     #[tokio::test]
     async fn list_records_returns_all() {
         let server = MockServer::start().await;
-        let body = dns_list_response(vec![
+        let body = dns_list_response(&[
             dns_record_json("r1", "a.example.com", "1.2.3.4", None),
             dns_record_json("r2", "b.example.com", "5.6.7.8", None),
         ]);
@@ -1182,7 +1214,7 @@ mod tests {
     #[tokio::test]
     async fn list_records_by_name_case_insensitive() {
         let server = MockServer::start().await;
-        let body = dns_list_response(vec![dns_record_json("r1", "example.com", "1.2.3.4", None)]);
+        let body = dns_list_response(&[dns_record_json("r1", "example.com", "1.2.3.4", None)]);
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
@@ -1201,7 +1233,7 @@ mod tests {
     #[tokio::test]
     async fn list_records_by_name_filters() {
         let server = MockServer::start().await;
-        let body = dns_list_response(vec![
+        let body = dns_list_response(&[
             dns_record_json("r1", "a.example.com", "1.2.3.4", None),
             dns_record_json("r2", "b.example.com", "5.6.7.8", None),
         ]);
@@ -1225,7 +1257,8 @@ mod tests {
     #[tokio::test]
     async fn create_record_success() {
         let server = MockServer::start().await;
-        let resp = dns_single_response(dns_record_json("new-id", "x.example.com", "9.9.9.9", None));
+        let resp =
+            dns_single_response(&dns_record_json("new-id", "x.example.com", "9.9.9.9", None));
         Mock::given(method("POST"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(ResponseTemplate::new(200).set_body_json(resp))
@@ -1251,7 +1284,7 @@ mod tests {
     #[tokio::test]
     async fn update_record_success() {
         let server = MockServer::start().await;
-        let resp = dns_single_response(dns_record_json("r1", "x.example.com", "10.0.0.1", None));
+        let resp = dns_single_response(&dns_record_json("r1", "x.example.com", "10.0.0.1", None));
         Mock::given(method("PUT"))
             .and(path("/zones/z1/dns_records/r1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(resp))
@@ -1298,14 +1331,14 @@ mod tests {
         // list returns empty
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(dns_list_response(vec![])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dns_list_response(&[])))
             .mount(&server)
             .await;
         // create
         Mock::given(method("POST"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_single_response(dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_single_response(&dns_record_json(
                     "new1",
                     "a.example.com",
                     "1.2.3.4",
@@ -1341,7 +1374,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[dns_record_json(
                     "r1",
                     "a.example.com",
                     "1.2.3.4",
@@ -1377,7 +1410,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[dns_record_json(
                     "r1",
                     "a.example.com",
                     "9.9.9.9",
@@ -1389,7 +1422,7 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path("/zones/z1/dns_records/r1"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_single_response(dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_single_response(&dns_record_json(
                     "r1",
                     "a.example.com",
                     "1.2.3.4",
@@ -1423,7 +1456,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[
                     dns_record_json("r1", "a.example.com", "9.9.9.9", None),
                     dns_record_json("r2", "a.example.com", "8.8.8.8", None),
                 ])),
@@ -1466,7 +1499,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[
                     dns_record_json("r1", "a.example.com", "1.2.3.4", None),
                     dns_record_json("r2", "a.example.com", "5.5.5.5", None),
                 ])),
@@ -1508,7 +1541,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[dns_record_json(
                     "r1",
                     "a.example.com",
                     "1.2.3.4",
@@ -1551,7 +1584,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(dns_list_response(vec![])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dns_list_response(&[])))
             .mount(&server)
             .await;
         // No POST mock -- if set_ips tries to POST, wiremock will return 404
@@ -1582,7 +1615,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[
                     dns_record_json("r1", "a.example.com", "1.2.3.4", None),
                     dns_record_json("r2", "a.example.com", "5.6.7.8", None),
                 ])),
@@ -1702,23 +1735,21 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![
-                    serde_json::json!({
-                        "id": "r1",
-                        "name": "a.example.com",
-                        "content": "1.2.3.4",
-                        "proxied": false,
-                        "ttl": 1,
-                        "comment": null
-                    }),
-                ])),
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[serde_json::json!({
+                    "id": "r1",
+                    "name": "a.example.com",
+                    "content": "1.2.3.4",
+                    "proxied": false,
+                    "ttl": 1,
+                    "comment": null
+                })])),
             )
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/zones/z1/dns_records/r1"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_single_response(dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_single_response(&dns_record_json(
                     "r1",
                     "a.example.com",
                     "1.2.3.4",
@@ -1756,7 +1787,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[dns_record_json(
                     "r1",
                     "a.example.com",
                     "9.9.9.9",
@@ -1791,7 +1822,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(dns_list_response(vec![])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dns_list_response(&[])))
             .mount(&server)
             .await;
 
@@ -1819,7 +1850,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[dns_record_json(
                     "r1",
                     "a.example.com",
                     "1.2.3.4",
@@ -1922,7 +1953,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/zones/z1/dns_records"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(dns_list_response(vec![dns_record_json(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[dns_record_json(
                     "r1",
                     "a.example.com",
                     "1.2.3.4",
@@ -2200,10 +2231,196 @@ mod tests {
             replacement.body_json::<serde_json::Value>().unwrap(),
             serde_json::json!([
                 { "ip": "10.0.0.2", "comment": "someone else" },
-                { "ip": "10.0.0.3", "comment": null },
+                { "ip": "10.0.0.3" },
                 { "ip": "10.0.0.4", "comment": "managed" }
             ])
         );
+    }
+
+    /// Cloudflare forces TTL=1 (auto) on proxied records. A configured non-auto
+    /// TTL must not cause endless PUT updates on every cycle.
+    #[tokio::test]
+    async fn set_ips_proxied_with_custom_ttl_does_not_loop() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/zones/z1/dns_records"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[serde_json::json!({
+                    "id": "r1",
+                    "name": "a.example.com",
+                    "content": "1.2.3.4",
+                    "proxied": true,
+                    "ttl": 1,
+                    "comment": null
+                })])),
+            )
+            .mount(&server)
+            .await;
+
+        let result = handle(&server.uri())
+            .set_ips(
+                "z1",
+                "a.example.com",
+                "A",
+                &["1.2.3.4".parse().unwrap()],
+                true,
+                Ttl::new(300),
+                None,
+                false,
+                &pp(),
+            )
+            .await;
+        assert_eq!(result, SetResult::Noop);
+    }
+
+    /// Changing an unproxied record back to Auto TTL (1) must trigger an update.
+    #[tokio::test]
+    async fn set_ips_updates_ttl_back_to_auto() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/zones/z1/dns_records"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[serde_json::json!({
+                    "id": "r1",
+                    "name": "a.example.com",
+                    "content": "1.2.3.4",
+                    "proxied": false,
+                    "ttl": 300,
+                    "comment": null
+                })])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/zones/z1/dns_records/r1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(dns_single_response(&dns_record_json(
+                    "r1",
+                    "a.example.com",
+                    "1.2.3.4",
+                    None,
+                ))),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = handle(&server.uri())
+            .set_ips(
+                "z1",
+                "a.example.com",
+                "A",
+                &["1.2.3.4".parse().unwrap()],
+                false,
+                Ttl::AUTO,
+                None,
+                false,
+                &pp(),
+            )
+            .await;
+        assert!(matches!(result, SetResult::Updated(_)));
+    }
+
+    /// IPv6 records stored in non-canonical form still match the detected IP.
+    #[tokio::test]
+    async fn set_ips_matches_ipv6_canonically() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/zones/z1/dns_records"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(dns_list_response(&[dns_record_json(
+                    "r1",
+                    "a.example.com",
+                    "2001:0DB8:0000:0000::1",
+                    None,
+                )])),
+            )
+            .mount(&server)
+            .await;
+
+        let result = handle(&server.uri())
+            .set_ips(
+                "z1",
+                "a.example.com",
+                "AAAA",
+                &["2001:db8::1".parse().unwrap()],
+                false,
+                Ttl::AUTO,
+                None,
+                false,
+                &pp(),
+            )
+            .await;
+        assert_eq!(result, SetResult::Noop);
+    }
+
+    /// Empty comment strings returned by Cloudflare match an unset comment.
+    #[tokio::test]
+    async fn set_waf_list_treats_empty_comment_as_none_and_matches_ipv6_canonically() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acct1/rules/lists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": [{ "id": "wl-1", "name": "mylist" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acct1/rules/lists/wl-1/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": [
+                    { "ip": "2001:0DB8::1", "comment": "" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let result = handle(&server.uri())
+            .set_waf_list(
+                &WAFList::new("acct1", "mylist").unwrap(),
+                &["2001:db8::1".parse().unwrap()],
+                None,
+                false,
+                &pp(),
+            )
+            .await;
+        assert_eq!(result, SetResult::Noop);
+    }
+
+    /// An unmanaged item sharing the detected IP must not be overwritten or
+    /// claimed as managed.
+    #[tokio::test]
+    async fn set_waf_list_does_not_steal_unmanaged_item_with_same_ip() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acct1/rules/lists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": [{ "id": "wl-1", "name": "mylist" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/accounts/acct1/rules/lists/wl-1/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": [
+                    { "ip": "10.0.0.1", "comment": "office-manual" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut h = handle(&server.uri());
+        h.managed_waf_comment_regex = Some(regex_lite::Regex::new("^managed$").unwrap());
+        let result = h
+            .set_waf_list(
+                &WAFList::new("acct1", "mylist").unwrap(),
+                &["10.0.0.1".parse().unwrap()],
+                Some("managed"),
+                false,
+                &pp(),
+            )
+            .await;
+        assert_eq!(result, SetResult::Noop);
     }
 
     #[tokio::test]

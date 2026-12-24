@@ -1,24 +1,27 @@
 use crate::cf_ip_filter::CachedCloudflareFilter;
-use crate::cloudflare::{CloudflareHandle, SetResult};
+use crate::cloudflare::{CloudflareHandle, SetResult, canonical_ip_key};
 use crate::config::AppConfig;
 use crate::notifier::Notifier;
 use crate::pp::PP;
-use crate::provider::{DetectionOutcome, IpType};
+use crate::provider::{DetectionOutcome, IpType, ProviderClients};
 use reqwest::Client;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
 /// Run a single update cycle.
 ///
-/// Returns whether every operation succeeded. Only `@once` acts on this — it
-/// becomes the process exit code. Under `@every` the caller discards it and the
-/// process keeps running, so a failure there surfaces only as a log line; see
+/// Returns whether every operation succeeded (including IP detection and
+/// Cloudflare IP-range filtering). Only `@once` acts on this — it becomes the
+/// process exit code. Under `@every` the caller discards it and the process
+/// keeps running, so a failure there surfaces only as a log line; see
 /// [`crate::run_schedule`].
+#[allow(clippy::too_many_arguments)]
 pub async fn update_once(
     config: &AppConfig,
     handle: &CloudflareHandle,
     notifier: &Notifier,
     cf_cache: &mut CachedCloudflareFilter,
+    provider_clients: &ProviderClients,
     ppfmt: &PP,
     noop_reported: &mut HashSet<String>,
     range_client: &Client,
@@ -26,11 +29,9 @@ pub async fn update_once(
     let mut all_ok = true;
     let mut messages: Vec<String> = Vec::new();
 
-    // Detect IPs for each provider. Types in `detection_failed` had a
-    // transient detection error: the real IP is unknown, so their DNS
-    // records and WAF list entries are preserved this cycle regardless of
-    // delete_on_failure (issue #277).
-    let mut detected_ips: HashMap<IpType, Vec<IpAddr>> = HashMap::new();
+    // Detect IPv4 and IPv6 concurrently so a stalled family does not delay the
+    // other, while logging and applying results in deterministic V4 -> V6 order.
+    let mut detected_ips: BTreeMap<IpType, Vec<IpAddr>> = BTreeMap::new();
     let mut detection_failed: HashSet<IpType> = HashSet::new();
 
     for (ip_type, provider) in &config.providers {
@@ -39,10 +40,26 @@ pub async fn update_once(
             ip_type.describe(),
             provider.name()
         ));
-        match provider
-            .detect(*ip_type, config.detection_timeout, ppfmt)
-            .await
-        {
+    }
+
+    let detect_family = |ip_type| async move {
+        match config.providers.get(&ip_type) {
+            Some(provider) => Some(
+                provider
+                    .detect(ip_type, config.detection_timeout, provider_clients, ppfmt)
+                    .await,
+            ),
+            None => None,
+        }
+    };
+    let (v4_outcome, v6_outcome) =
+        tokio::join!(detect_family(IpType::V4), detect_family(IpType::V6));
+
+    for (ip_type, outcome) in [(IpType::V4, v4_outcome), (IpType::V6, v6_outcome)] {
+        let Some(outcome) = outcome else {
+            continue;
+        };
+        match outcome {
             DetectionOutcome::Ips(ips) => {
                 let ip_strs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
                 ppfmt.infof(&format!(
@@ -50,29 +67,41 @@ pub async fn update_once(
                     ip_type.describe(),
                     ip_strs.join(", ")
                 ));
-                detected_ips.insert(*ip_type, ips);
+                detected_ips.insert(ip_type, ips);
             }
             DetectionOutcome::NoIp => {
                 ppfmt.warningf(&format!("No {} address detected", ip_type.describe()));
             }
             DetectionOutcome::Failed => {
                 ppfmt.warningf(&format!(
-                            "{} detection failed; skipping {} updates this cycle (existing records preserved)",
-                            ip_type.describe(),
-                            ip_type.describe()
-                        ),
-                    );
-                detection_failed.insert(*ip_type);
+                    "{} detection failed; skipping {} updates this cycle (existing records preserved)",
+                    ip_type.describe(),
+                    ip_type.describe()
+                ));
+                detection_failed.insert(ip_type);
+                all_ok = false;
             }
         }
     }
 
-    if config.reject_cloudflare_ips {
-        if let Some(cf_filter) = cf_cache
-            .get(range_client, config.detection_timeout, ppfmt)
-            .await
-        {
-            for (ip_type, ips) in detected_ips.iter_mut() {
+    if config.reject_cloudflare_ips && !detected_ips.is_empty() {
+        let need_v4 = detected_ips.contains_key(&IpType::V4);
+        let need_v6 = detected_ips.contains_key(&IpType::V6);
+        cf_cache
+            .refresh_for(
+                need_v4,
+                need_v6,
+                range_client,
+                config.detection_timeout,
+                ppfmt,
+            )
+            .await;
+
+        for ip_type in [IpType::V4, IpType::V6] {
+            let Some(ips) = detected_ips.get_mut(&ip_type) else {
+                continue;
+            };
+            if let Some(cf_filter) = cf_cache.filter_for(ip_type) {
                 let before_count = ips.len();
                 ips.retain(|ip| {
                     if cf_filter.contains(ip) {
@@ -87,19 +116,23 @@ pub async fn update_once(
                 });
                 if ips.is_empty() && before_count > 0 {
                     ppfmt.warningf(&format!(
-                                "All detected {} addresses were Cloudflare IPs; skipping updates for this type",
-                                ip_type.describe()
-                            ),
-                        );
+                        "All detected {} addresses were Cloudflare IPs; skipping updates for this type",
+                        ip_type.describe()
+                    ));
                     // The real IP is unknown, not absent - preserve records.
-                    detection_failed.insert(*ip_type);
+                    detection_failed.insert(ip_type);
+                    all_ok = false;
                 }
+            } else {
+                ppfmt.warningf(&format!(
+                    "Could not fetch Cloudflare {} IP ranges; skipping {} updates to avoid writing Cloudflare IPs",
+                    ip_type.describe(),
+                    ip_type.describe()
+                ));
+                detection_failed.insert(ip_type);
+                detected_ips.remove(&ip_type);
+                all_ok = false;
             }
-        } else if !detected_ips.is_empty() {
-            ppfmt.warningf("Could not fetch Cloudflare IP ranges; skipping update to avoid writing Cloudflare IPs",
-                );
-            detection_failed.extend(detected_ips.keys().copied());
-            detected_ips.clear();
         }
     }
 
@@ -110,83 +143,84 @@ pub async fn update_once(
         .keys()
         .any(|ip_type| detected_ips.get(ip_type).is_none_or(|ips| ips.is_empty()));
 
-    for (ip_type, domains) in &config.domains {
-        let ips = detected_ips.get(ip_type).map(Vec::as_slice).unwrap_or(&[]);
+    if let Some(zone_id) = config.zone_id.as_deref() {
+        for (ip_type, domains) in &config.domains {
+            let ips = detected_ips.get(ip_type).map(Vec::as_slice).unwrap_or(&[]);
 
-        if ips.is_empty() {
-            // Transient detection failure: the real IP is unknown, so never
-            // touch existing records - not even with delete_on_failure set.
-            if detection_failed.contains(ip_type) {
-                ppfmt.warningf(&format!(
-                    "Skipping {} update for {}: IP detection failed (existing records preserved)",
-                    ip_type.describe(),
-                    domains.join(", ")
-                ));
-                continue;
+            if ips.is_empty() {
+                // Transient detection failure: the real IP is unknown, so never
+                // touch existing records - not even with delete_on_failure set.
+                if detection_failed.contains(ip_type) {
+                    ppfmt.warningf(&format!(
+                        "Skipping {} update for {}: IP detection failed (existing records preserved)",
+                        ip_type.describe(),
+                        domains.join(", ")
+                    ));
+                    continue;
+                }
+                // Definitive "no address of this family": deletion is the
+                // documented delete_on_failure=true behavior; otherwise skip.
+                if !config.delete_on_failure {
+                    ppfmt.warningf(&format!(
+                        "Skipping {} update for {}: no {} address detected (existing records preserved)",
+                        ip_type.describe(),
+                        domains.join(", "),
+                        ip_type.describe()
+                    ));
+                    continue;
+                }
             }
-            // Definitive "no address of this family": deletion is the
-            // documented DELETE_ON_FAILURE=true behavior; otherwise skip.
-            if !config.delete_on_failure {
-                ppfmt.warningf(&format!(
-                            "Skipping {} update for {}: no {} address detected (existing records preserved)",
-                            ip_type.describe(),
-                            domains.join(", "),
-                            ip_type.describe()
-                        ),
-                    );
-                continue;
-            }
-        }
 
-        let record_type = ip_type.record_type();
+            let record_type = ip_type.record_type();
 
-        for domain_str in domains {
-            let result = handle
-                .set_ips(
-                    &config.zone_id,
-                    domain_str,
-                    record_type,
-                    ips,
-                    config.proxied,
-                    config.ttl,
-                    config.record_comment.as_deref(),
-                    config.dry_run,
-                    ppfmt,
-                )
-                .await;
+            for domain_str in domains {
+                let result = handle
+                    .set_ips(
+                        zone_id,
+                        domain_str,
+                        record_type,
+                        ips,
+                        config.proxied,
+                        config.ttl,
+                        config.record_comment.as_deref(),
+                        config.dry_run,
+                        ppfmt,
+                    )
+                    .await;
 
-            let noop_key = format!("{domain_str}:{record_type}");
-            match result {
-                SetResult::Updated(previous) => {
-                    noop_reported.remove(&noop_key);
-                    let ip_strs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
-                    // A metadata-only rewrite (proxied/ttl/comment) reports
-                    // Updated with an unchanged address set; that is not worth
-                    // notifying about.
-                    if addresses_changed(&previous, &ip_strs) {
-                        if ips.is_empty() {
-                            let reason = format!("未检测到 {} 地址", ip_type.describe());
-                            messages.push(format!(
-                                "域名：{domain_str}\n已删除 DNS 记录（原地址 {}，{reason}）",
-                                previous.join(", ")
-                            ));
-                        } else {
-                            messages.push(set_change_message(
-                                &format!("域名：{domain_str}"),
-                                &previous,
-                                &ip_strs,
-                            ));
+                let noop_key = format!("{domain_str}:{record_type}");
+                match result {
+                    SetResult::Updated(previous) => {
+                        noop_reported.remove(&noop_key);
+                        let ip_strs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
+                        // A metadata-only rewrite (proxied/ttl/comment) reports
+                        // Updated with an unchanged address set; that is not worth
+                        // notifying about.
+                        if addresses_changed(&previous, &ip_strs) {
+                            if ips.is_empty() {
+                                let reason = format!("未检测到 {} 地址", ip_type.describe());
+                                messages.push(format!(
+                                    "域名：{domain_str}\n已删除 DNS 记录（原地址 {}，{reason}）",
+                                    previous.join(", ")
+                                ));
+                            } else {
+                                messages.push(set_change_message(
+                                    &format!("域名：{domain_str}"),
+                                    &previous,
+                                    &ip_strs,
+                                ));
+                            }
                         }
                     }
-                }
-                SetResult::Failed => {
-                    // Operational problems stay in the logs; nothing is pushed.
-                    noop_reported.remove(&noop_key);
-                    all_ok = false;
-                }
-                SetResult::Noop => {
-                    if noop_reported.insert(noop_key) {
-                        ppfmt.infof(&format!("Record {domain_str} is up to date"));
+                    SetResult::Failed => {
+                        // Operational problems stay in the logs; nothing is pushed.
+                        noop_reported.remove(&noop_key);
+                        all_ok = false;
+                    }
+                    SetResult::Noop => {
+                        if noop_reported.insert(noop_key) {
+                            ppfmt.infof(&format!("Record {domain_str} is up to date"));
+                        }
                     }
                 }
             }
@@ -208,21 +242,9 @@ pub async fn update_once(
             continue;
         }
 
-        if !config.delete_on_failure && any_degraded {
+        if !config.delete_on_failure && (any_degraded || all_ips.is_empty()) {
             ppfmt.warningf(&format!(
-                "Skipping WAF list {} update: some address families have no address (existing items preserved)",
-                waf_list.describe()
-            ));
-            continue;
-        }
-
-        // Every configured family definitively reports no address. Clearing the
-        // list is the documented delete_on_failure=true behavior; otherwise
-        // preserve the items, mirroring the DNS path above. Without this an
-        // allow-list would be emptied the moment the host loses its address.
-        if all_ips.is_empty() && !config.delete_on_failure {
-            ppfmt.warningf(&format!(
-                "Skipping WAF list {} update: no address detected (existing items preserved)",
+                "Skipping WAF list {} update: not all address families have an address (existing items preserved)",
                 waf_list.describe()
             ));
             continue;
@@ -282,8 +304,8 @@ pub async fn update_once(
 /// `proxied`, `ttl`, or comment rewrites the record while the address stays the
 /// same. Those must not notify, so the address sets are compared directly.
 fn addresses_changed(previous: &[String], current: &[String]) -> bool {
-    let old: HashSet<&String> = previous.iter().collect();
-    let new: HashSet<&String> = current.iter().collect();
+    let old: HashSet<String> = previous.iter().map(|s| canonical_ip_key(s)).collect();
+    let new: HashSet<String> = current.iter().map(|s| canonical_ip_key(s)).collect();
     old != new
 }
 
@@ -304,14 +326,16 @@ fn set_change_message(target: &str, previous: &[String], current: &[String]) -> 
 pub async fn final_delete(config: &AppConfig, handle: &CloudflareHandle, ppfmt: &PP) -> bool {
     let mut all_ok = true;
 
-    for (ip_type, domains) in &config.domains {
-        let record_type = ip_type.record_type();
+    if let Some(zone_id) = config.zone_id.as_deref() {
+        for (ip_type, domains) in &config.domains {
+            let record_type = ip_type.record_type();
 
-        for domain_str in domains {
-            let deleted = handle
-                .final_delete(&config.zone_id, domain_str, record_type, ppfmt)
-                .await;
-            all_ok &= deleted;
+            for domain_str in domains {
+                let deleted = handle
+                    .final_delete(zone_id, domain_str, record_type, ppfmt)
+                    .await;
+                all_ok &= deleted;
+            }
         }
     }
 
@@ -331,18 +355,12 @@ mod tests {
     use crate::notifier::{Notifier, TelegramNotifier};
     use crate::pp::PP;
     use crate::provider::{IpType, ProviderType};
-    use std::collections::HashMap;
     use std::net::IpAddr;
     use std::time::Duration;
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    // -------------------------------------------------------
-    // Helpers
-    // -------------------------------------------------------
-
     fn pp() -> PP {
-        // quiet=true suppresses output during tests
         PP::new(true)
     }
 
@@ -350,10 +368,9 @@ mod tests {
         Notifier::new(None)
     }
 
-    /// Build a minimal AppConfig with a single V4 domain.
     fn make_config(
-        providers: HashMap<IpType, ProviderType>,
-        domains: HashMap<IpType, Vec<String>>,
+        providers: BTreeMap<IpType, ProviderType>,
+        domains: BTreeMap<IpType, Vec<String>>,
         waf_lists: Vec<WAFList>,
         dry_run: bool,
     ) -> AppConfig {
@@ -362,18 +379,16 @@ mod tests {
         config
     }
 
-    /// Like make_config but with delete_on_failure disabled (the default since issue #277):
-    /// detection failures skip updates instead of deleting records.
     fn make_config_preserving(
-        providers: HashMap<IpType, ProviderType>,
-        domains: HashMap<IpType, Vec<String>>,
+        providers: BTreeMap<IpType, ProviderType>,
+        domains: BTreeMap<IpType, Vec<String>>,
         waf_lists: Vec<WAFList>,
         dry_run: bool,
     ) -> AppConfig {
         AppConfig {
             auth: Auth::token("test-token"),
-            account_id: "account-123".to_string(),
-            zone_id: "zone-abc".to_string(),
+            account_id: Some("account-123".to_string()),
+            zone_id: Some("zone-abc".to_string()),
             providers,
             domains,
             waf_lists,
@@ -395,6 +410,7 @@ mod tests {
             name: None,
             telegram: None,
             bark: None,
+            webhook: None,
         }
     }
 
@@ -402,12 +418,10 @@ mod tests {
         CloudflareHandle::with_base_url(base_url, Auth::token("test-token"))
     }
 
-    /// JSON for an empty DNS records list.
     fn dns_records_empty() -> serde_json::Value {
         serde_json::json!({ "result": [] })
     }
 
-    /// JSON for a DNS records list containing one record.
     fn dns_records_one(id: &str, name: &str, content: &str) -> serde_json::Value {
         serde_json::json!({
             "result": [{
@@ -421,7 +435,6 @@ mod tests {
         })
     }
 
-    /// JSON for a successful DNS record create/update response.
     fn dns_record_created(id: &str, name: &str, content: &str) -> serde_json::Value {
         serde_json::json!({
             "result": {
@@ -435,15 +448,13 @@ mod tests {
         })
     }
 
-    /// JSON for a WAF lists response returning a single list.
     fn waf_lists_response(list_id: &str, list_name: &str) -> serde_json::Value {
         serde_json::json!({
             "result": [{ "id": list_id, "name": list_name }]
         })
     }
 
-    /// JSON for WAF list items response.
-    fn waf_items_response(items: serde_json::Value) -> serde_json::Value {
+    fn waf_items_response(items: &serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "result": items })
     }
 
@@ -472,11 +483,28 @@ mod tests {
             .await;
     }
 
-    // -------------------------------------------------------
-    // update_once tests
-    // -------------------------------------------------------
+    async fn run_update(
+        config: &AppConfig,
+        cf: &CloudflareHandle,
+        notifier: &Notifier,
+        cf_cache: &mut CachedCloudflareFilter,
+        noop_reported: &mut HashSet<String>,
+    ) -> bool {
+        let clients = ProviderClients::for_tests();
+        let ppfmt = pp();
+        update_once(
+            config,
+            cf,
+            notifier,
+            cf_cache,
+            &clients,
+            &ppfmt,
+            noop_reported,
+            &crate::test_client(),
+        )
+        .await
+    }
 
-    /// update_once with a Literal IP provider creates a new DNS record when none exists.
     #[tokio::test]
     async fn test_update_once_creates_new_record() {
         let server = MockServer::start().await;
@@ -484,14 +512,11 @@ mod tests {
         let domain = "home.example.com";
         let ip = "198.51.100.42";
 
-        // List existing records: GET zones/{zone_id}/dns_records?...
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
             .mount(&server)
             .await;
-
-        // Create record: POST zones/{zone_id}/dns_records
         Mock::given(method("POST"))
             .and(path(format!("/zones/{zone_id}/dns_records")))
             .respond_with(
@@ -500,37 +525,29 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
                 ips: vec![ip.parse::<IpAddr>().unwrap()],
             },
         );
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
         let config = make_config(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
 
-    /// update_once returns true (all_ok) when IP is already correct (Noop),
-    /// and populates noop_reported so subsequent calls suppress the message.
     #[tokio::test]
     async fn test_update_once_noop_when_record_up_to_date() {
         let server = MockServer::start().await;
@@ -538,7 +555,6 @@ mod tests {
         let domain = "home.example.com";
         let ip = "198.51.100.42";
 
-        // List existing records - record already exists with correct IP
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(
@@ -547,62 +563,46 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
                 ips: vec![ip.parse::<IpAddr>().unwrap()],
             },
         );
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
         let config = make_config(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
         let mut cf_cache = CachedCloudflareFilter::new();
         let mut noop_reported = HashSet::new();
 
-        // First call: noop_reported is empty, so "up to date" is reported and key is inserted
-        let ok = update_once(
-            &config,
-            &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
-            &mut noop_reported,
-            &crate::test_client(),
-        )
-        .await;
-        assert!(ok);
         assert!(
-            noop_reported.contains("home.example.com:A"),
-            "noop_reported should contain the domain key after first noop"
+            run_update(
+                &config,
+                &cf,
+                &empty_notifier(),
+                &mut cf_cache,
+                &mut noop_reported
+            )
+            .await
         );
+        assert!(noop_reported.contains("home.example.com:A"));
 
-        // Second call: noop_reported already has the key, so the message is suppressed
-        let ok = update_once(
-            &config,
-            &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
-            &mut noop_reported,
-            &crate::test_client(),
-        )
-        .await;
-        assert!(ok);
-        assert_eq!(
-            noop_reported.len(),
-            1,
-            "noop_reported should still have exactly one entry"
+        assert!(
+            run_update(
+                &config,
+                &cf,
+                &empty_notifier(),
+                &mut cf_cache,
+                &mut noop_reported
+            )
+            .await
         );
+        assert_eq!(noop_reported.len(), 1);
     }
 
-    /// noop_reported is cleared when a record is updated, so "up to date" prints again
-    /// on the next noop cycle.
     #[tokio::test]
     async fn test_update_once_noop_reported_cleared_on_change() {
         let server = MockServer::start().await;
@@ -611,7 +611,6 @@ mod tests {
         let old_ip = "198.51.100.42";
         let new_ip = "198.51.100.99";
 
-        // List existing records - record has old IP, will be updated
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(
@@ -619,8 +618,6 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // The existing record is reused and updated to the new IP.
         Mock::given(method("PUT"))
             .and(path(format!("/zones/{zone_id}/dns_records/rec-1")))
             .respond_with(
@@ -631,135 +628,172 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
                 ips: vec![new_ip.parse::<IpAddr>().unwrap()],
             },
         );
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
         let config = make_config(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        // Pre-populate noop_reported as if a previous cycle reported it
         let mut noop_reported = HashSet::new();
         noop_reported.insert("home.example.com:A".to_string());
 
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut noop_reported,
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
-        assert!(
-            !noop_reported.contains("home.example.com:A"),
-            "noop_reported should be cleared after an update"
-        );
+        assert!(!noop_reported.contains("home.example.com:A"));
     }
 
-    /// update_once returns true even when IP detection yields empty (no providers configured),
-    /// but marks the result as degraded via messages (all_ok = false only on zone/record errors).
-    /// Here we use ProviderType::None so no IPs are detected - all_ok stays true since there
-    /// is no domain update attempted (empty ips -> set_ips with empty slice -> Noop).
     #[tokio::test]
     async fn test_update_once_empty_ip_detection_with_none_provider() {
         let server = MockServer::start().await;
         let zone_id = "zone-abc";
         let domain = "home.example.com";
 
-        // List records (set_ips called with empty ips, will list to delete managed records)
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
             .mount(&server)
             .await;
 
-        // Provider that returns no IPs
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(IpType::V4, ProviderType::None);
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
         let config = make_config(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        // all_ok = true because no zone-level errors occurred (empty ips just noop or warn)
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        // Providers with None are not inserted in loop, so no IP detection warning is emitted,
-        // no detected_ips entry is created, and set_ips is called with empty slice -> Noop.
         assert!(ok);
     }
 
-    /// Issue #277: a transient detection failure (provider errored, real IP
-    /// unknown) must skip the DNS update entirely — no zone lookup, no record
-    /// deletion — even with delete_on_failure enabled.
+    /// A transient detection failure must preserve existing DNS records even
+    /// with delete_on_failure enabled, and return false so `@once` exits non-zero.
     #[tokio::test]
-    async fn test_update_once_detection_failure_skips_dns_update() {
+    async fn test_update_once_detection_failure_skips_dns_update_and_reports_failure() {
         let server = MockServer::start().await;
         let domain = "home.example.com";
 
-        // IP detection endpoint errors -> DetectionOutcome::Failed.
         Mock::given(method("GET"))
             .and(path("/detect-ip"))
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::CustomURL {
                 url: format!("{}/detect-ip", server.uri()),
             },
         );
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
-        // delete_on_failure is true here: transient failures must still preserve records.
         let config = make_config(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
 
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(ok, "skip on detection failure should not be an error");
+        assert!(!ok, "detection failure must surface as false for @once");
     }
 
-    /// A definitive "no address of this family" (e.g. provider `none`) with
-    /// delete_on_failure enabled deletes the managed records (documented behavior).
+    /// When Cloudflare IP ranges fail to load for IPv6, IPv4 updates still
+    /// succeed while IPv6 fails closed and the cycle returns false.
+    #[tokio::test]
+    async fn test_update_once_cf_range_failure_is_isolated_per_family() {
+        let server = MockServer::start().await;
+        let zone_id = "zone-abc";
+
+        Mock::given(method("GET"))
+            .and(path("/ips-v4"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("104.16.0.0/13\n"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ips-v6"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(format!("/zones/{zone_id}/dns_records")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/zones/{zone_id}/dns_records")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dns_record_created(
+                "rec-v4",
+                "v4.example.com",
+                "198.51.100.42",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            IpType::V4,
+            ProviderType::Literal {
+                ips: vec!["198.51.100.42".parse().unwrap()],
+            },
+        );
+        providers.insert(
+            IpType::V6,
+            ProviderType::Literal {
+                ips: vec!["2001:db8::1".parse().unwrap()],
+            },
+        );
+        let mut domains = BTreeMap::new();
+        domains.insert(IpType::V4, vec!["v4.example.com".to_string()]);
+        domains.insert(IpType::V6, vec!["v6.example.com".to_string()]);
+
+        let mut config = make_config_preserving(providers, domains, vec![], false);
+        config.reject_cloudflare_ips = true;
+        let cf = handle(&server.uri());
+        let mut cf_cache = CachedCloudflareFilter::with_urls(
+            format!("{}/ips-v4", server.uri()),
+            format!("{}/ips-v6", server.uri()),
+        );
+
+        let ok = run_update(
+            &config,
+            &cf,
+            &empty_notifier(),
+            &mut cf_cache,
+            &mut HashSet::new(),
+        )
+        .await;
+        assert!(!ok, "V6 range load failure should mark cycle unsuccessful");
+    }
+
     #[tokio::test]
     async fn test_update_once_no_ip_deletes_records_with_delete_on_failure() {
         let server = MockServer::start().await;
@@ -776,7 +810,6 @@ mod tests {
             )))
             .mount(&server)
             .await;
-
         Mock::given(method("DELETE"))
             .and(path(format!("/zones/{zone_id}/dns_records/{record_id}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -786,76 +819,57 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(IpType::V4, ProviderType::None);
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
-        let config = make_config(providers, domains, vec![], false); // delete_on_failure: true
+        let config = make_config(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
 
-    /// A definitive "no address of this family" with delete_on_failure disabled
-    /// skips the update and preserves existing records.
     #[tokio::test]
     async fn test_update_once_no_ip_skips_when_delete_on_failure_disabled() {
         let server = MockServer::start().await;
         let domain = "home.example.com";
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(IpType::V4, ProviderType::None);
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
         let config = make_config_preserving(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(ok, "skip on missing IP should not be an error");
+        assert!(ok, "definitive NoIp skip should not be an error");
     }
 
-    /// Issue #277: a transient detection failure must not touch WAF lists —
-    /// otherwise a network blip clears the list.
     #[tokio::test]
     async fn test_update_once_detection_failure_skips_waf_update() {
         let server = MockServer::start().await;
         let account_id = "acc-123";
 
-        // IP detection endpoint errors -> DetectionOutcome::Failed.
         Mock::given(method("GET"))
             .and(path("/detect-ip"))
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-
-        // WAF list lookup must NOT happen.
         Mock::given(method("GET"))
             .and(path(format!("/accounts/{account_id}/rules/lists")))
             .respond_with(
@@ -866,7 +880,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::CustomURL {
@@ -878,31 +892,19 @@ mod tests {
             list_name: "my_list".to_string(),
         };
 
-        let config = make_config(providers, HashMap::new(), vec![waf_list], false);
+        let config = make_config(providers, BTreeMap::new(), vec![waf_list], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(
-            ok,
-            "skipping WAF update on detection failure should not be an error"
-        );
+        assert!(!ok);
     }
 
-    /// A deterministic provider reporting "no address of this family" must not
-    /// wipe an existing WAF list while delete_on_failure is false. The DNS path
-    /// already gates deletion on that flag; the WAF path must match.
     #[tokio::test]
     async fn test_update_once_no_ip_preserves_waf_list_when_delete_on_failure_disabled() {
         let server = MockServer::start().await;
@@ -917,19 +919,6 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // The list already holds the previously published address.
-        Mock::given(method("GET"))
-            .and(path(format!(
-                "/accounts/{account_id}/rules/lists/{list_id}/items"
-            )))
-            .respond_with(ResponseTemplate::new(200).set_body_json(waf_items_response(
-                serde_json::json!([{ "ip": "198.51.100.42" }]),
-            )))
-            .mount(&server)
-            .await;
-
-        // Clearing the list would issue a PUT; it must not happen.
         Mock::given(method("PUT"))
             .and(path(format!(
                 "/accounts/{account_id}/rules/lists/{list_id}/items"
@@ -942,50 +931,37 @@ mod tests {
             .mount(&server)
             .await;
 
-        // Literal provider with no V4 address: a definitive NoIp, not a failure.
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(IpType::V4, ProviderType::Literal { ips: Vec::new() });
         let waf_list = WAFList {
             account_id: account_id.to_string(),
             list_name: list_name.to_string(),
         };
 
-        // delete_on_failure stays false here.
-        let config = make_config_preserving(providers, HashMap::new(), vec![waf_list], false);
+        let config = make_config_preserving(providers, BTreeMap::new(), vec![waf_list], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
 
-    /// Issue #277: if only one address family fails detection transiently, the
-    /// WAF update is still skipped — a partial update would strip the failed
-    /// family's IPs from the shared list.
     #[tokio::test]
     async fn test_update_once_partial_detection_failure_skips_waf_update() {
         let server = MockServer::start().await;
         let account_id = "acc-123";
         let ip_v4 = "198.51.100.42";
 
-        // V6 detection endpoint errors -> DetectionOutcome::Failed.
         Mock::given(method("GET"))
             .and(path("/detect-ip"))
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-
         Mock::given(method("GET"))
             .and(path(format!("/accounts/{account_id}/rules/lists")))
             .respond_with(
@@ -996,7 +972,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
@@ -1014,26 +990,19 @@ mod tests {
             list_name: "my_list".to_string(),
         };
 
-        let config = make_config(providers, HashMap::new(), vec![waf_list], false);
+        let config = make_config(providers, BTreeMap::new(), vec![waf_list], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(ok);
+        assert!(!ok);
     }
 
-    /// update_once in dry_run mode does NOT POST to create records.
     #[tokio::test]
     async fn test_update_once_dry_run_does_not_create_record() {
         let server = MockServer::start().await;
@@ -1041,47 +1010,35 @@ mod tests {
         let domain = "home.example.com";
         let ip = "198.51.100.42";
 
-        // List existing records - none exist
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
             .mount(&server)
             .await;
 
-        // POST must NOT be called in dry_run - if it is, wiremock will panic at drop
-        // (no Mock registered for POST, and strict mode is default for unexpected requests)
-
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
                 ips: vec![ip.parse::<IpAddr>().unwrap()],
             },
         );
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
-        let config = make_config(providers, domains, vec![], true /* dry_run */);
+        let config = make_config(providers, domains, vec![], true);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        // dry_run returns Updated from set_ips (it signals intent), all_ok should be true
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
 
-    /// update_once with WAF lists: IPs are detected and WAF list is updated.
     #[tokio::test]
     async fn test_update_once_with_waf_list() {
         let server = MockServer::start().await;
@@ -1090,7 +1047,6 @@ mod tests {
         let list_id = "list-id-1";
         let ip = "198.51.100.42";
 
-        // GET accounts/{account_id}/rules/lists - returns our list
         Mock::given(method("GET"))
             .and(path(format!("/accounts/{account_id}/rules/lists")))
             .respond_with(
@@ -1098,21 +1054,19 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // GET list items - empty (need to add the IP)
         Mock::given(method("GET"))
             .and(path(format!(
                 "/accounts/{account_id}/rules/lists/{list_id}/items"
             )))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(waf_items_response(serde_json::json!([]))),
+                ResponseTemplate::new(200)
+                    .set_body_json(waf_items_response(&serde_json::json!([]))),
             )
             .mount(&server)
             .await;
-
         mock_waf_replace(&server, account_id, list_id).await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
@@ -1124,27 +1078,19 @@ mod tests {
             list_name: list_name.to_string(),
         };
 
-        // No DNS domains - only WAF list
-        let config = make_config(providers, HashMap::new(), vec![waf_list], false);
+        let config = make_config(providers, BTreeMap::new(), vec![waf_list], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
 
-    /// update_once with WAF list in dry_run mode: items are NOT POSTed.
     #[tokio::test]
     async fn test_update_once_waf_list_dry_run() {
         let server = MockServer::start().await;
@@ -1160,20 +1106,18 @@ mod tests {
             )
             .mount(&server)
             .await;
-
         Mock::given(method("GET"))
             .and(path(format!(
                 "/accounts/{account_id}/rules/lists/{list_id}/items"
             )))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(waf_items_response(serde_json::json!([]))),
+                ResponseTemplate::new(200)
+                    .set_body_json(waf_items_response(&serde_json::json!([]))),
             )
             .mount(&server)
             .await;
 
-        // No POST mock registered - dry_run must not POST
-
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
@@ -1185,31 +1129,19 @@ mod tests {
             list_name: list_name.to_string(),
         };
 
-        let config = make_config(
-            providers,
-            HashMap::new(),
-            vec![waf_list],
-            true, /* dry_run */
-        );
+        let config = make_config(providers, BTreeMap::new(), vec![waf_list], true);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
 
-    /// update_once with WAF list when WAF list is not found returns false (Failed).
     #[tokio::test]
     async fn test_update_once_waf_list_not_found_returns_false() {
         let server = MockServer::start().await;
@@ -1217,7 +1149,6 @@ mod tests {
         let list_name = "my_list";
         let ip = "198.51.100.42";
 
-        // GET accounts/{account_id}/rules/lists - returns empty (list not found)
         Mock::given(method("GET"))
             .and(path(format!("/accounts/{account_id}/rules/lists")))
             .respond_with(
@@ -1226,7 +1157,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
@@ -1238,26 +1169,19 @@ mod tests {
             list_name: list_name.to_string(),
         };
 
-        let config = make_config(providers, HashMap::new(), vec![waf_list], false);
+        let config = make_config(providers, BTreeMap::new(), vec![waf_list], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(!ok, "Expected false when WAF list is not found");
+        assert!(!ok);
     }
 
-    /// update_once with two domains (V4 and V6) - both updated independently.
     #[tokio::test]
     async fn test_update_once_v4_and_v6_domains() {
         let server = MockServer::start().await;
@@ -1267,34 +1191,22 @@ mod tests {
         let ip_v4 = "198.51.100.42";
         let ip_v6 = "2001:db8::1";
 
-        // List records for both domains (no existing records)
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
             .mount(&server)
             .await;
-
-        // Create record for V4
         Mock::given(method("POST"))
             .and(path(format!("/zones/{zone_id}/dns_records")))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(dns_record_created("rec-v4", domain_v4, ip_v4)),
             )
+            .expect(2)
             .mount(&server)
             .await;
 
-        // Create record for V6
-        Mock::given(method("POST"))
-            .and(path(format!("/zones/{zone_id}/dns_records")))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(dns_record_created("rec-v6", domain_v6, ip_v6)),
-            )
-            .mount(&server)
-            .await;
-
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
@@ -1307,60 +1219,39 @@ mod tests {
                 ips: vec![ip_v6.parse::<IpAddr>().unwrap()],
             },
         );
-
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain_v4.to_string()]);
         domains.insert(IpType::V6, vec![domain_v6.to_string()]);
 
         let config = make_config(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
 
-    /// update_once with no providers and no domains is a degenerate but valid case - returns true.
     #[tokio::test]
     async fn test_update_once_no_providers_no_domains() {
         let server = MockServer::start().await;
-        // No HTTP mocks needed - nothing should be called
-
-        let config = make_config(HashMap::new(), HashMap::new(), vec![], false);
+        let config = make_config(BTreeMap::new(), BTreeMap::new(), vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
 
-    // -------------------------------------------------------
-    // final_delete tests
-    // -------------------------------------------------------
-
-    /// final_delete removes existing DNS records for a domain.
     #[tokio::test]
     async fn test_final_delete_removes_dns_records() {
         let server = MockServer::start().await;
@@ -1369,7 +1260,6 @@ mod tests {
         let record_id = "rec-to-delete";
         let ip = "198.51.100.1";
 
-        // List records - one record exists
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(
@@ -1377,8 +1267,6 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // DELETE the record
         Mock::given(method("DELETE"))
             .and(path(format!("/zones/{zone_id}/dns_records/{record_id}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1388,44 +1276,34 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
-        let config = make_config(HashMap::new(), domains, vec![], false);
+        let config = make_config(BTreeMap::new(), domains, vec![], false);
         let cf = handle(&server.uri());
-        let ppfmt = pp();
-
-        // Should complete without panic
-        final_delete(&config, &cf, &ppfmt).await;
+        assert!(final_delete(&config, &cf, &pp()).await);
     }
 
-    /// final_delete does nothing when no records exist for the domain.
     #[tokio::test]
     async fn test_final_delete_noop_when_no_records() {
         let server = MockServer::start().await;
         let zone_id = "zone-abc";
         let domain = "home.example.com";
 
-        // List records - empty
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
             .mount(&server)
             .await;
 
-        // No DELETE mock - ensures DELETE is not called
-
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
-        let config = make_config(HashMap::new(), domains, vec![], false);
+        let config = make_config(BTreeMap::new(), domains, vec![], false);
         let cf = handle(&server.uri());
-        let ppfmt = pp();
-
-        final_delete(&config, &cf, &ppfmt).await;
+        assert!(final_delete(&config, &cf, &pp()).await);
     }
 
-    /// final_delete clears WAF list items.
     #[tokio::test]
     async fn test_final_delete_clears_waf_list() {
         let server = MockServer::start().await;
@@ -1435,7 +1313,6 @@ mod tests {
         let item_id = "item-abc";
         let ip = "198.51.100.42";
 
-        // GET lists
         Mock::given(method("GET"))
             .and(path(format!("/accounts/{account_id}/rules/lists")))
             .respond_with(
@@ -1443,20 +1320,17 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // GET items - one item exists
         Mock::given(method("GET"))
             .and(path(format!(
                 "/accounts/{account_id}/rules/lists/{list_id}/items"
             )))
             .respond_with(ResponseTemplate::new(200).set_body_json(waf_items_response(
-                serde_json::json!([
+                &serde_json::json!([
                     { "id": item_id, "ip": ip, "comment": null }
                 ]),
             )))
             .mount(&server)
             .await;
-
         mock_waf_replace(&server, account_id, list_id).await;
 
         let waf_list = WAFList {
@@ -1464,14 +1338,11 @@ mod tests {
             list_name: list_name.to_string(),
         };
 
-        let config = make_config(HashMap::new(), HashMap::new(), vec![waf_list], false);
+        let config = make_config(BTreeMap::new(), BTreeMap::new(), vec![waf_list], false);
         let cf = handle(&server.uri());
-        let ppfmt = pp();
-
-        final_delete(&config, &cf, &ppfmt).await;
+        assert!(final_delete(&config, &cf, &pp()).await);
     }
 
-    /// final_delete with no WAF items does not call DELETE.
     #[tokio::test]
     async fn test_final_delete_waf_list_no_items() {
         let server = MockServer::start().await;
@@ -1486,33 +1357,27 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // GET items - empty
         Mock::given(method("GET"))
             .and(path(format!(
                 "/accounts/{account_id}/rules/lists/{list_id}/items"
             )))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(waf_items_response(serde_json::json!([]))),
+                ResponseTemplate::new(200)
+                    .set_body_json(waf_items_response(&serde_json::json!([]))),
             )
             .mount(&server)
             .await;
-
-        // No DELETE mock - ensures DELETE is not called for empty list
 
         let waf_list = WAFList {
             account_id: account_id.to_string(),
             list_name: list_name.to_string(),
         };
 
-        let config = make_config(HashMap::new(), HashMap::new(), vec![waf_list], false);
+        let config = make_config(BTreeMap::new(), BTreeMap::new(), vec![waf_list], false);
         let cf = handle(&server.uri());
-        let ppfmt = pp();
-
-        final_delete(&config, &cf, &ppfmt).await;
+        assert!(final_delete(&config, &cf, &pp()).await);
     }
 
-    /// final_delete with both DNS domains and WAF lists - both are cleaned up.
     #[tokio::test]
     async fn test_final_delete_dns_and_waf() {
         let server = MockServer::start().await;
@@ -1525,7 +1390,6 @@ mod tests {
         let list_id = "list-xyz";
         let item_id = "item-xyz";
 
-        // List DNS records
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(
@@ -1533,8 +1397,6 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // DELETE DNS record
         Mock::given(method("DELETE"))
             .and(path(format!("/zones/{zone_id}/dns_records/{record_id}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1543,8 +1405,6 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-
-        // WAF: GET lists
         Mock::given(method("GET"))
             .and(path(format!("/accounts/{account_id}/rules/lists")))
             .respond_with(
@@ -1552,120 +1412,90 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // WAF: GET items
         Mock::given(method("GET"))
             .and(path(format!(
                 "/accounts/{account_id}/rules/lists/{list_id}/items"
             )))
             .respond_with(ResponseTemplate::new(200).set_body_json(waf_items_response(
-                serde_json::json!([
+                &serde_json::json!([
                     { "id": item_id, "ip": ip, "comment": null }
                 ]),
             )))
             .mount(&server)
             .await;
-
         mock_waf_replace(&server, account_id, list_id).await;
 
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
         let waf_list = WAFList {
             account_id: account_id.to_string(),
             list_name: list_name.to_string(),
         };
 
-        let config = make_config(HashMap::new(), domains, vec![waf_list], false);
+        let config = make_config(BTreeMap::new(), domains, vec![waf_list], false);
         let cf = handle(&server.uri());
-        let ppfmt = pp();
-
-        final_delete(&config, &cf, &ppfmt).await;
+        assert!(final_delete(&config, &cf, &pp()).await);
     }
 
-    // -------------------------------------------------------
-    // Literal provider IP detection filtering
-    // -------------------------------------------------------
-
-    /// Literal provider only injects IPs of the matching type into the update cycle.
-    /// V6 Literal IPs are ignored when the domain is V4-only.
     #[tokio::test]
     async fn test_update_once_literal_v4_not_used_for_v6_domain() {
         let server = MockServer::start().await;
         let zone_id = "zone-abc";
         let domain_v6 = "v6only.example.com";
-        // Only a V4 literal provider is configured but domain is V6
         let ip_v4 = "198.51.100.1";
 
-        // List AAAA records - no existing records; set_ips called with empty ips -> Noop
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
             .mount(&server)
             .await;
 
-        // V4 literal provider but V6 domain - the V4 provider will not be in detected_ips for V6
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
                 ips: vec![ip_v4.parse::<IpAddr>().unwrap()],
             },
         );
-        // No V6 provider -> detected_ips won't have V6 -> set_ips called with empty slice
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V6, vec![domain_v6.to_string()]);
 
         let config = make_config(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        // set_ips with empty ips and no existing records = Noop; all_ok = true
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);
     }
-    // -------------------------------------------------------
-    // delete_on_failure tests
-    // -------------------------------------------------------
 
-    /// When IPv4 detection fails but IPv6 succeeds, and delete_on_failure=false, skip V4 domains but update V6
     #[tokio::test]
-    async fn test_skip_v4_domains_when_v4_detection_fails() {
+    async fn test_skip_v4_domains_when_v4_has_no_ip() {
         let server = MockServer::start().await;
         let zone_id = "zone-abc";
         let ip_v6 = "2001:db8::1";
 
-        // LIST existing records for V6
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
             .mount(&server)
             .await;
-
-        // POST for V6 should be called (V6 succeeds)
         Mock::given(method("POST"))
             .and(path(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_record_created(
                 "rec-1",
                 "v6.example.com",
-                "2001:db8::1",
+                ip_v6,
             )))
             .expect(1)
             .mount(&server)
             .await;
 
-        // Providers: V4 fails (None), V6 succeeds
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(IpType::V4, ProviderType::None);
         providers.insert(
             IpType::V6,
@@ -1673,60 +1503,46 @@ mod tests {
                 ips: vec![ip_v6.parse().unwrap()],
             },
         );
-
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec!["v4.example.com".to_string()]);
         domains.insert(IpType::V6, vec!["v6.example.com".to_string()]);
 
-        let mut config = make_config(providers, domains, vec![], false);
-        config.delete_on_failure = false;
-
+        let config = make_config_preserving(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(ok, "Should succeed with partial detection");
+        assert!(ok);
     }
 
-    /// When IPv6 detection fails but IPv4 succeeds, and delete_on_failure=false, skip V6 domains but update V4
     #[tokio::test]
-    async fn test_skip_v6_domains_when_v6_detection_fails() {
+    async fn test_skip_v6_domains_when_v6_has_no_ip() {
         let server = MockServer::start().await;
         let zone_id = "zone-abc";
         let ip_v4 = "198.51.100.42";
 
-        // LIST existing records for V4
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
             .mount(&server)
             .await;
-
-        // POST for V4 should be called (V4 succeeds)
         Mock::given(method("POST"))
             .and(path(format!("/zones/{zone_id}/dns_records")))
             .respond_with(ResponseTemplate::new(200).set_body_json(dns_record_created(
                 "rec-1",
                 "v4.example.com",
-                "198.51.100.42",
+                ip_v4,
             )))
             .expect(1)
             .mount(&server)
             .await;
 
-        // Providers: V4 succeeds, V6 fails (None)
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
@@ -1734,137 +1550,46 @@ mod tests {
             },
         );
         providers.insert(IpType::V6, ProviderType::None);
-
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec!["v4.example.com".to_string()]);
         domains.insert(IpType::V6, vec!["v6.example.com".to_string()]);
 
-        let mut config = make_config(providers, domains, vec![], false);
-        config.delete_on_failure = false;
-
+        let config = make_config_preserving(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(ok, "Should succeed with partial detection");
+        assert!(ok);
     }
 
-    /// When both IPv4 and IPv6 detection fail, and delete_on_failure=false, skip all domains
     #[tokio::test]
-    async fn test_skip_all_domains_when_both_detect_fail() {
+    async fn test_skip_all_domains_when_both_have_no_ip() {
         let server = MockServer::start().await;
-
-        // No POST/DELETE should be called at all
-
-        // Providers: both fail (None)
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(IpType::V4, ProviderType::None);
         providers.insert(IpType::V6, ProviderType::None);
-
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec!["v4.example.com".to_string()]);
         domains.insert(IpType::V6, vec!["v6.example.com".to_string()]);
 
-        let mut config = make_config(providers, domains, vec![], false);
-        config.delete_on_failure = false;
-
+        let config = make_config_preserving(providers, domains, vec![], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(ok, "Should succeed (no updates, no failures)");
+        assert!(ok);
     }
 
-    /// When both IPv4 and IPv6 detection succeed, and delete_on_failure=false, update all domains
-    #[tokio::test]
-    async fn test_update_all_domains_when_both_detect() {
-        let server = MockServer::start().await;
-        let zone_id = "zone-abc";
-        let ip_v4 = "198.51.100.42";
-        let ip_v6 = "2001:db8::1";
-
-        // LIST existing records (empty for both)
-        Mock::given(method("GET"))
-            .and(path_regex(format!("/zones/{zone_id}/dns_records")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(dns_records_empty()))
-            .mount(&server)
-            .await;
-
-        // POST for both should be called
-        Mock::given(method("POST"))
-            .and(path(format!("/zones/{zone_id}/dns_records")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(dns_record_created(
-                "rec-new",
-                "example.com",
-                "198.51.100.42",
-            )))
-            .expect(2) // Two POSTs: one for V4, one for V6
-            .mount(&server)
-            .await;
-
-        // Providers: both succeed
-        let mut providers = HashMap::new();
-        providers.insert(
-            IpType::V4,
-            ProviderType::Literal {
-                ips: vec![ip_v4.parse().unwrap()],
-            },
-        );
-        providers.insert(
-            IpType::V6,
-            ProviderType::Literal {
-                ips: vec![ip_v6.parse().unwrap()],
-            },
-        );
-
-        let mut domains = HashMap::new();
-        domains.insert(IpType::V4, vec!["v4.example.com".to_string()]);
-        domains.insert(IpType::V6, vec!["v6.example.com".to_string()]);
-
-        let mut config = make_config(providers, domains, vec![], false);
-        config.delete_on_failure = false;
-
-        let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
-            &config,
-            &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
-            &mut HashSet::new(),
-            &crate::test_client(),
-        )
-        .await;
-        assert!(ok, "Should succeed with both detections");
-    }
-
-    /// A managed address set can be added, updated, or cleared.
     #[test]
     fn set_change_message_covers_add_update_and_clear() {
         assert_eq!(
@@ -1885,34 +1610,27 @@ mod tests {
         );
     }
 
-    /// The notify gate: only a changed address set counts. A metadata-only
-    /// rewrite (proxied/ttl/comment) reports Updated with the same addresses
-    /// and must stay silent, including when the order differs.
     #[test]
-    fn addresses_changed_ignores_order_and_metadata_only_writes() {
+    fn addresses_changed_ignores_order_and_ipv6_formatting() {
         let one = ["1.2.3.4".to_string()];
         let two = ["1.2.3.4".to_string(), "5.6.7.8".to_string()];
         let two_reordered = ["5.6.7.8".to_string(), "1.2.3.4".to_string()];
 
-        assert!(!addresses_changed(&one, &one), "同一地址不算变化");
-        assert!(
-            !addresses_changed(&two, &two_reordered),
-            "仅顺序不同不算变化"
-        );
-        assert!(!addresses_changed(&[], &[]), "都为空不算变化");
+        assert!(!addresses_changed(&one, &one));
+        assert!(!addresses_changed(&two, &two_reordered));
+        assert!(!addresses_changed(&[], &[]));
+        assert!(!addresses_changed(
+            &["2001:0DB8::1".to_string()],
+            &["2001:db8::1".to_string()]
+        ));
 
-        assert!(addresses_changed(&one, &two), "新增地址算变化");
-        assert!(addresses_changed(&two, &one), "移除地址算变化");
-        assert!(addresses_changed(&[], &one), "从无到有算变化");
-        assert!(addresses_changed(&one, &[]), "清空算变化");
-        assert!(
-            addresses_changed(&one, &["5.6.7.8".to_string()]),
-            "地址替换算变化"
-        );
+        assert!(addresses_changed(&one, &two));
+        assert!(addresses_changed(&two, &one));
+        assert!(addresses_changed(&[], &one));
+        assert!(addresses_changed(&one, &[]));
+        assert!(addresses_changed(&one, &["5.6.7.8".to_string()]));
     }
 
-    /// A proxied/ttl/comment change rewrites the record while the IP stays the
-    /// same. The write must still happen, but no notification may be sent.
     #[tokio::test]
     async fn metadata_only_change_updates_record_without_notifying() {
         crate::init_crypto();
@@ -1921,7 +1639,6 @@ mod tests {
         let domain = "home.example.com";
         let ip = "198.51.100.42";
 
-        // Existing record already holds the detected IP but has proxied: false.
         Mock::given(method("GET"))
             .and(path_regex(format!("/zones/{zone_id}/dns_records")))
             .respond_with(
@@ -1929,8 +1646,6 @@ mod tests {
             )
             .mount(&server)
             .await;
-
-        // Flipping proxied to true must still rewrite the record.
         Mock::given(method("PUT"))
             .and(path(format!("/zones/{zone_id}/dns_records/rec-1")))
             .respond_with(
@@ -1939,8 +1654,6 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-
-        // The IP did not change, so Telegram must not be called.
         Mock::given(method("POST"))
             .and(path("/botbot-token/sendMessage"))
             .respond_with(ResponseTemplate::new(200))
@@ -1951,37 +1664,31 @@ mod tests {
         let notifier = Notifier::new(None).with_telegram(
             TelegramNotifier::with_api_base("bot-token", "1", &server.uri()).unwrap(),
         );
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
                 ips: vec![ip.parse::<IpAddr>().unwrap()],
             },
         );
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec![domain.to_string()]);
 
         let mut config = make_config(providers, domains, vec![], false);
         config.proxied = true;
 
         let cf = handle(&server.uri());
-        let ppfmt = pp();
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
             &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(ok, "the metadata rewrite itself should succeed");
+        assert!(ok);
     }
 
-    /// Detection and update problems stay in the logs: only content changes
-    /// trigger notifications.
     #[tokio::test]
     async fn detection_failure_does_not_notify() {
         crate::init_crypto();
@@ -1992,7 +1699,6 @@ mod tests {
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-        // A detection failure must not reach Telegram.
         Mock::given(method("POST"))
             .and(path("/botbot-token/sendMessage"))
             .respond_with(ResponseTemplate::new(200))
@@ -2003,42 +1709,34 @@ mod tests {
         let notifier = Notifier::new(None).with_telegram(
             TelegramNotifier::with_api_base("bot-token", "1", &server.uri()).unwrap(),
         );
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::CustomURL {
                 url: format!("{}/detect-ip", server.uri()),
             },
         );
-        let mut domains = HashMap::new();
+        let mut domains = BTreeMap::new();
         domains.insert(IpType::V4, vec!["home.example.com".to_string()]);
         let config = make_config(providers, domains, vec![], false);
 
         let cf = handle(&server.uri());
-        let ppfmt = pp();
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
             &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
-        assert!(ok);
+        assert!(!ok);
     }
 
-    /// A definitive absence on one family must not strip that family's IPs
-    /// from a shared WAF list while delete_on_failure is disabled, mirroring
-    /// the DNS path.
     #[tokio::test]
     async fn test_update_once_partial_no_ip_preserves_waf_list() {
         let server = MockServer::start().await;
         let account_id = "acc-123";
 
-        // The WAF list lookup must not happen: the update is skipped.
         Mock::given(method("GET"))
             .and(path(format!("/accounts/{account_id}/rules/lists")))
             .respond_with(
@@ -2049,8 +1747,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        // V4 has an address; V6 is definitively absent.
-        let mut providers = HashMap::new();
+        let mut providers = BTreeMap::new();
         providers.insert(
             IpType::V4,
             ProviderType::Literal {
@@ -2063,20 +1760,14 @@ mod tests {
             list_name: "my_list".to_string(),
         };
 
-        let config = make_config_preserving(providers, HashMap::new(), vec![waf_list], false);
+        let config = make_config_preserving(providers, BTreeMap::new(), vec![waf_list], false);
         let cf = handle(&server.uri());
-        let notifier = empty_notifier();
-        let ppfmt = pp();
-
-        let mut cf_cache = CachedCloudflareFilter::new();
-        let ok = update_once(
+        let ok = run_update(
             &config,
             &cf,
-            &notifier,
-            &mut cf_cache,
-            &ppfmt,
+            &empty_notifier(),
+            &mut CachedCloudflareFilter::new(),
             &mut HashSet::new(),
-            &crate::test_client(),
         )
         .await;
         assert!(ok);

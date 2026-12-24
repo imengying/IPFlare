@@ -1,11 +1,14 @@
-use crate::pp::PP;
+use crate::pp::{PP, truncate_for_log};
 use reqwest::Client;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::path::Path;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IpType {
     V4,
     V6,
@@ -40,6 +43,54 @@ pub enum ProviderType {
     None,
 }
 
+/// Reusable family-pinned HTTP clients for network-based IP providers.
+///
+/// Built once at startup instead of per cycle so TLS configuration and
+/// connection pools are not recreated on every poll.
+pub struct ProviderClients {
+    v4: Option<Client>,
+    v6: Option<Client>,
+}
+
+impl ProviderClients {
+    pub fn for_providers(
+        providers: &BTreeMap<IpType, ProviderType>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let build_for = |ip_type| -> Result<Option<Client>, String> {
+            if providers
+                .get(&ip_type)
+                .is_some_and(ProviderType::is_network)
+            {
+                build_split_client(ip_type, timeout).map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+        Ok(Self {
+            v4: build_for(IpType::V4)?,
+            v6: build_for(IpType::V6)?,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        crate::init_crypto();
+        let timeout = Duration::from_secs(5);
+        Self {
+            v4: Some(build_split_client(IpType::V4, timeout).expect("Failed to build V4 client")),
+            v6: Some(build_split_client(IpType::V6, timeout).expect("Failed to build V6 client")),
+        }
+    }
+
+    pub fn get(&self, ip_type: IpType) -> Option<&Client> {
+        match ip_type {
+            IpType::V4 => self.v4.as_ref(),
+            IpType::V6 => self.v6.as_ref(),
+        }
+    }
+}
+
 impl ProviderType {
     pub fn name(&self) -> &str {
         match self {
@@ -53,6 +104,16 @@ impl ProviderType {
             ProviderType::Literal { .. } => "literal:",
             ProviderType::None => "none",
         }
+    }
+
+    pub fn is_network(&self) -> bool {
+        matches!(
+            self,
+            ProviderType::CloudflareTrace
+                | ProviderType::CloudflareDOH
+                | ProviderType::Ipify
+                | ProviderType::CustomURL { .. }
+        )
     }
 
     /// Parse a provider string like "cloudflare.trace", "url:https://...", "literal:1.2.3.4"
@@ -74,16 +135,30 @@ impl ProviderType {
             return Ok(ProviderType::Local);
         }
         if let Some(iface) = input.strip_prefix("local.iface.stable:") {
+            let iface = iface.trim();
+            if iface.is_empty() {
+                return Err("local.iface.stable requires an interface name".to_string());
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err("local.iface.stable is only supported on Linux".to_string());
+            }
+            #[cfg(target_os = "linux")]
             return Ok(ProviderType::StableLocalIface {
                 interface: iface.to_string(),
             });
         }
         if let Some(iface) = input.strip_prefix("local.iface:") {
+            let iface = iface.trim();
+            if iface.is_empty() {
+                return Err("local.iface requires an interface name".to_string());
+            }
             return Ok(ProviderType::LocalIface {
                 interface: iface.to_string(),
             });
         }
         if let Some(url) = input.strip_prefix("url:") {
+            let url = url.trim();
             match reqwest::Url::parse(url) {
                 Ok(parsed) => {
                     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -102,6 +177,9 @@ impl ProviderType {
                 .map(|s| s.trim().parse::<IpAddr>())
                 .collect();
             match ips {
+                Ok(ips) if ips.is_empty() => {
+                    Err("literal provider requires at least one IP address".to_string())
+                }
                 Ok(ips) => Ok(ProviderType::Literal { ips }),
                 Err(e) => Err(format!("Invalid IP in literal provider: {e}")),
             }
@@ -110,52 +188,61 @@ impl ProviderType {
         }
     }
 
-    /// Detect IPs using this provider, distinguishing a transient detection
-    /// failure from a definitive "this host has no address of this family".
+    /// Detect IPs using this provider, distinguishing a transient or system
+    /// error from a definitive "this host has no address of this family".
     ///
-    /// Network-based providers (trace, DoH, ipify, custom URL) can only fail —
-    /// an empty result means the lookup errored and the real IP is unknown, so
-    /// callers must not touch existing DNS records. Local sources (interfaces,
-    /// routing table, literals, `none`) are deterministic: an empty result is a
-    /// true absence and `delete_on_failure` semantics may apply.
-    pub async fn detect(&self, ip_type: IpType, timeout: Duration, ppfmt: &PP) -> DetectionOutcome {
-        let ips = self.detect_ips(ip_type, timeout, ppfmt).await;
-        if !ips.is_empty() {
-            return DetectionOutcome::Ips(ips);
+    /// Network-based providers (trace, DoH, ipify, custom URL) return `Failed`
+    /// on any error so callers preserve existing DNS records. Local sources
+    /// distinguish OS/IO errors (`Failed`) from a clean enumeration that finds
+    /// no global address (`NoIp`), so `delete_on_failure` only runs on a true
+    /// absence.
+    pub async fn detect(
+        &self,
+        ip_type: IpType,
+        timeout: Duration,
+        clients: &ProviderClients,
+        ppfmt: &PP,
+    ) -> DetectionOutcome {
+        if self.is_network() {
+            let Some(client) = clients.get(ip_type) else {
+                ppfmt.warningf(&format!(
+                    "Missing {}-only HTTP client for {}",
+                    ip_type.describe(),
+                    self.name()
+                ));
+                return DetectionOutcome::Failed;
+            };
+            return match self {
+                ProviderType::CloudflareTrace => {
+                    detect_cloudflare_trace(client, ip_type, timeout, ppfmt).await
+                }
+                ProviderType::CloudflareDOH => {
+                    detect_cloudflare_doh(client, ip_type, timeout, ppfmt).await
+                }
+                ProviderType::Ipify => detect_ipify(client, ip_type, timeout, ppfmt).await,
+                ProviderType::CustomURL { url } => {
+                    detect_plain_text_ip(client, url, "custom URL", ip_type, timeout, ppfmt).await
+                }
+                _ => unreachable!(),
+            };
         }
-        match self {
-            ProviderType::None
-            | ProviderType::Literal { .. }
-            | ProviderType::Local
-            | ProviderType::LocalIface { .. }
-            | ProviderType::StableLocalIface { .. } => DetectionOutcome::NoIp,
-            ProviderType::CloudflareTrace
-            | ProviderType::CloudflareDOH
-            | ProviderType::Ipify
-            | ProviderType::CustomURL { .. } => DetectionOutcome::Failed,
-        }
-    }
 
-    /// Detect IPs using this provider.
-    ///
-    /// Network providers build their own family-pinned client rather than taking
-    /// a shared one, because the address they report depends on which family the
-    /// connection used. See [`build_split_client`].
-    async fn detect_ips(&self, ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Vec<IpAddr> {
         match self {
-            ProviderType::CloudflareTrace => detect_cloudflare_trace(ip_type, timeout, ppfmt).await,
-            ProviderType::CloudflareDOH => detect_cloudflare_doh(ip_type, timeout, ppfmt).await,
-            ProviderType::Ipify => detect_ipify(ip_type, timeout, ppfmt).await,
             ProviderType::Local => detect_local(ip_type, ppfmt),
             ProviderType::LocalIface { interface } => detect_local_iface(interface, ip_type, ppfmt),
             ProviderType::StableLocalIface { interface } => {
                 detect_stable_local_iface(interface, ip_type, ppfmt)
             }
-            ProviderType::CustomURL { url } => {
-                detect_plain_text_ip(url, "custom URL", ip_type, timeout, ppfmt).await
+            ProviderType::Literal { ips } => {
+                let filtered = filter_ips_by_type(ips, ip_type);
+                if filtered.is_empty() {
+                    DetectionOutcome::NoIp
+                } else {
+                    DetectionOutcome::Ips(filtered)
+                }
             }
-            ProviderType::Literal { ips } => filter_ips_by_type(ips, ip_type),
-            ProviderType::None => Vec::new(),
+            ProviderType::None => DetectionOutcome::NoIp,
+            _ => unreachable!(),
         }
     }
 }
@@ -167,8 +254,8 @@ pub enum DetectionOutcome {
     Ips(Vec<IpAddr>),
     /// The provider ran and definitively reports no address of this family.
     NoIp,
-    /// Detection errored (network failure, bad response); the real IP is
-    /// unknown and existing DNS records must be preserved.
+    /// Detection errored (network failure, bad response, OS/IO error); the real
+    /// IP is unknown and existing DNS records must be preserved.
     Failed,
 }
 
@@ -185,14 +272,65 @@ const CF_TRACE_PRIMARY: &str = "https://cloudflare.com/cdn-cgi/trace";
 const CF_TRACE_FALLBACK: &str = "https://api.cloudflare.com/cdn-cgi/trace";
 
 fn parse_trace_ip(body: &str) -> Option<&str> {
-    body.lines().find_map(|line| line.strip_prefix("ip="))
+    body.lines()
+        .find_map(|line| line.strip_prefix("ip="))
+        .map(str::trim)
 }
 
-async fn fetch_trace_ip(client: &Client, url: &str, timeout: Duration) -> Option<IpAddr> {
-    let resp = client.get(url).timeout(timeout).send().await.ok()?;
-    let body = resp.text().await.ok()?;
-    let ip_str = parse_trace_ip(&body)?;
-    ip_str.parse::<IpAddr>().ok()
+async fn fetch_trace_ip(
+    client: &Client,
+    url: &str,
+    label: &str,
+    ip_type: IpType,
+    timeout: Duration,
+    ppfmt: &PP,
+) -> Option<IpAddr> {
+    let resp = match client.get(url).timeout(timeout).send().await {
+        Ok(resp) => resp,
+        Err(error) => {
+            ppfmt.warningf(&format!(
+                "{} trace ({label}) request failed: {error}",
+                ip_type.describe()
+            ));
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        ppfmt.warningf(&format!(
+            "{} trace ({label}) returned HTTP {}",
+            ip_type.describe(),
+            resp.status()
+        ));
+        return None;
+    }
+    let body = match resp.text().await {
+        Ok(body) => body,
+        Err(error) => {
+            ppfmt.warningf(&format!(
+                "Failed to read {} trace ({label}) response: {error}",
+                ip_type.describe()
+            ));
+            return None;
+        }
+    };
+    let Some(ip_str) = parse_trace_ip(&body) else {
+        ppfmt.warningf(&format!(
+            "{} trace ({label}) response missing ip= field",
+            ip_type.describe()
+        ));
+        return None;
+    };
+    match ip_str.parse::<IpAddr>() {
+        Ok(ip) => Some(ip),
+        Err(_) => {
+            ppfmt.warningf(&format!(
+                "{} trace ({label}) returned invalid IP '{}'",
+                ip_type.describe(),
+                truncate_for_log(ip_str, 64)
+            ));
+            None
+        }
+    }
 }
 
 /// A DNS resolver that filters lookup results to a single address family.
@@ -218,7 +356,7 @@ impl Resolve for FilteredResolver {
                 .collect();
             if addrs.is_empty() {
                 return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
+                    ErrorKind::AddrNotAvailable,
                     format!("no {} addresses found", ip_type.describe()),
                 ))
                     as Box<dyn std::error::Error + Send + Sync>);
@@ -236,90 +374,127 @@ impl Resolve for FilteredResolver {
 /// Every network-based provider needs this: an echo endpoint reports whichever
 /// family the connection actually used, so a dual-stack hostname on a shared
 /// client can answer an IPv6 query with an IPv4 address.
-fn build_split_client(ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Client {
+fn build_split_client(ip_type: IpType, timeout: Duration) -> Result<Client, String> {
     let client_builder = Client::builder()
         .dns_resolver(FilteredResolver { ip_type })
         .timeout(timeout);
     #[cfg(test)]
     let client_builder = client_builder.no_proxy();
-    match client_builder.build() {
-        Ok(client) => client,
-        Err(error) => {
-            // A default client is not family-pinned, so it can report the wrong
-            // address. validate_detected_ip still rejects a family mismatch, so
-            // this degrades to "no address detected" rather than a bad record.
-            ppfmt.warningf(&format!(
-                "Failed to build {}-only HTTP client ({error}); detection may not report an address",
-                ip_type.describe()
-            ));
-            Client::new()
-        }
-    }
+    client_builder.build().map_err(|error| {
+        format!(
+            "Failed to build {}-only HTTP client: {error}",
+            ip_type.describe()
+        )
+    })
 }
 
-async fn detect_cloudflare_trace(ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Vec<IpAddr> {
-    let client = build_split_client(ip_type, timeout, ppfmt);
-
-    if let Some(ip) = fetch_trace_ip(&client, CF_TRACE_PRIMARY, timeout).await
+async fn detect_cloudflare_trace(
+    client: &Client,
+    ip_type: IpType,
+    timeout: Duration,
+    ppfmt: &PP,
+) -> DetectionOutcome {
+    if let Some(ip) =
+        fetch_trace_ip(client, CF_TRACE_PRIMARY, "primary", ip_type, timeout, ppfmt).await
         && validate_detected_ip(&ip, ip_type, ppfmt)
     {
-        return vec![ip];
+        return DetectionOutcome::Ips(vec![ip]);
     }
     ppfmt.warningf(&format!(
         "{} not detected via primary, trying fallback",
         ip_type.describe()
     ));
 
-    if let Some(ip) = fetch_trace_ip(&client, CF_TRACE_FALLBACK, timeout).await
+    if let Some(ip) = fetch_trace_ip(
+        client,
+        CF_TRACE_FALLBACK,
+        "fallback",
+        ip_type,
+        timeout,
+        ppfmt,
+    )
+    .await
         && validate_detected_ip(&ip, ip_type, ppfmt)
     {
-        return vec![ip];
+        return DetectionOutcome::Ips(vec![ip]);
     }
     ppfmt.warningf(&format!(
-            "{} not detected via fallback. Verify your ISP or DNS provider isn't blocking Cloudflare's IPs.",
-            ip_type.describe()
-        ),
-    );
+        "{} not detected via fallback. Verify your ISP or DNS provider isn't blocking Cloudflare's IPs.",
+        ip_type.describe()
+    ));
 
-    Vec::new()
+    DetectionOutcome::Failed
 }
 
 // --- Cloudflare DNS over HTTPS ---
 
-async fn detect_cloudflare_doh(ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Vec<IpAddr> {
-    // whoami.cloudflare reports the address the query arrived from, so the
-    // connection has to be pinned to the family being detected.
-    let client = build_split_client(ip_type, timeout, ppfmt);
-
+async fn detect_cloudflare_doh(
+    client: &Client,
+    ip_type: IpType,
+    timeout: Duration,
+    ppfmt: &PP,
+) -> DetectionOutcome {
     let query = build_dns_query(b"\x06whoami\x0Acloudflare\x00", 16, 3); // TXT=16, CH=3
 
-    let resp = client
+    let resp = match client
         .post("https://cloudflare-dns.com/dns-query")
         .header("Content-Type", "application/dns-message")
         .header("Accept", "application/dns-message")
         .body(query)
         .timeout(timeout)
         .send()
-        .await;
-
-    match resp {
-        Ok(r) => {
-            if let Ok(body) = r.bytes().await
-                && let Some(ip_str) = parse_dns_txt_response(&body)
-                && let Ok(ip) = ip_str.parse::<IpAddr>()
-                && validate_detected_ip(&ip, ip_type, ppfmt)
-            {
-                return vec![ip];
-            }
-        }
-        Err(e) => {
+        .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
             ppfmt.warningf(&format!(
-                "{} not detected via Cloudflare DoH: {e}",
+                "{} not detected via Cloudflare DoH: {error}",
                 ip_type.describe()
             ));
+            return DetectionOutcome::Failed;
+        }
+    };
+
+    if !resp.status().is_success() {
+        ppfmt.warningf(&format!(
+            "{} Cloudflare DoH returned HTTP {}",
+            ip_type.describe(),
+            resp.status()
+        ));
+        return DetectionOutcome::Failed;
+    }
+
+    let body = match resp.bytes().await {
+        Ok(body) => body,
+        Err(error) => {
+            ppfmt.warningf(&format!(
+                "Failed to read {} Cloudflare DoH response: {error}",
+                ip_type.describe()
+            ));
+            return DetectionOutcome::Failed;
+        }
+    };
+
+    let Some(ip_str) = parse_dns_txt_response(&body) else {
+        ppfmt.warningf(&format!(
+            "{} Cloudflare DoH returned invalid DNS TXT response",
+            ip_type.describe()
+        ));
+        return DetectionOutcome::Failed;
+    };
+
+    match ip_str.parse::<IpAddr>() {
+        Ok(ip) if validate_detected_ip(&ip, ip_type, ppfmt) => DetectionOutcome::Ips(vec![ip]),
+        Ok(_) => DetectionOutcome::Failed,
+        Err(_) => {
+            ppfmt.warningf(&format!(
+                "{} Cloudflare DoH returned invalid IP '{}'",
+                ip_type.describe(),
+                truncate_for_log(&ip_str, 64)
+            ));
+            DetectionOutcome::Failed
         }
     }
-    Vec::new()
 }
 
 fn build_dns_query(name: &[u8], qtype: u16, qclass: u16) -> Vec<u8> {
@@ -351,6 +526,7 @@ fn parse_dns_txt_response(data: &[u8]) -> Option<String> {
     if data[3] & 0x0F != 0 {
         return None;
     }
+    let qdcount = u16::from_be_bytes([data[4], data[5]]);
     let ancount = u16::from_be_bytes([data[6], data[7]]);
     if ancount == 0 {
         return None;
@@ -358,9 +534,13 @@ fn parse_dns_txt_response(data: &[u8]) -> Option<String> {
 
     // Skip header (12 bytes) + question section
     let mut pos = 12;
-    // Skip question name
-    pos = skip_dns_name(data, pos)?;
-    pos += 4; // Skip QTYPE + QCLASS
+    for _ in 0..qdcount {
+        pos = skip_dns_name(data, pos)?;
+        if pos + 4 > data.len() {
+            return None;
+        }
+        pos += 4; // Skip QTYPE + QCLASS
+    }
 
     // Parse answer
     for _ in 0..ancount {
@@ -379,10 +559,14 @@ fn parse_dns_txt_response(data: &[u8]) -> Option<String> {
         let rdlength = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
         pos += 2;
 
-        if rtype == 16 && rdlength > 1 && pos + rdlength <= data.len() {
+        if pos + rdlength > data.len() {
+            return None;
+        }
+
+        if rtype == 16 && rdlength > 1 {
             // TXT record: first byte is string length
             let txt_len = data[pos] as usize;
-            if txt_len > 0 && pos + 1 + txt_len <= data.len() {
+            if txt_len > 0 && txt_len < rdlength {
                 let txt = String::from_utf8_lossy(&data[pos + 1..pos + 1 + txt_len]);
                 // Strip surrounding quotes if present
                 let txt = txt.trim_matches('"');
@@ -404,8 +588,15 @@ fn skip_dns_name(data: &[u8], mut pos: usize) -> Option<usize> {
             return Some(pos + 1);
         }
         if len & 0xC0 == 0xC0 {
-            // Pointer
+            // Compression pointer is two bytes.
+            if pos + 1 >= data.len() {
+                return None;
+            }
             return Some(pos + 2);
+        }
+        if len & 0xC0 != 0 {
+            // Reserved label type.
+            return None;
         }
         pos += 1 + len;
     }
@@ -413,68 +604,82 @@ fn skip_dns_name(data: &[u8], mut pos: usize) -> Option<usize> {
 
 // --- Ipify ---
 
-async fn detect_ipify(ip_type: IpType, timeout: Duration, ppfmt: &PP) -> Vec<IpAddr> {
-    // api4/api6 are already single-family hostnames, so the split client is
-    // belt-and-braces here; it keeps every network provider on one code path.
+async fn detect_ipify(
+    client: &Client,
+    ip_type: IpType,
+    timeout: Duration,
+    ppfmt: &PP,
+) -> DetectionOutcome {
     let url = match ip_type {
         IpType::V4 => "https://api4.ipify.org",
         IpType::V6 => "https://api6.ipify.org",
     };
 
-    detect_plain_text_ip(url, "ipify", ip_type, timeout, ppfmt).await
+    detect_plain_text_ip(client, url, "ipify", ip_type, timeout, ppfmt).await
 }
 
 // --- Local (auto) ---
 
-fn detect_local(ip_type: IpType, ppfmt: &PP) -> Vec<IpAddr> {
+fn is_definitive_no_route_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::AddrNotAvailable
+    )
+}
+
+fn detect_local(ip_type: IpType, ppfmt: &PP) -> DetectionOutcome {
     let target = match ip_type {
         IpType::V4 => "1.1.1.1:443",
         IpType::V6 => "[2606:4700:4700::1111]:443",
     };
 
-    match UdpSocket::bind(match ip_type {
+    let socket = match UdpSocket::bind(match ip_type {
         IpType::V4 => "0.0.0.0:0",
         IpType::V6 => "[::]:0",
     }) {
-        Ok(socket) => match socket.connect(target) {
-            Ok(()) => match socket.local_addr() {
-                Ok(addr) => {
-                    let ip = addr.ip();
-                    if matches_ip_type(&ip, ip_type) && is_global(&ip) {
-                        vec![ip]
-                    } else {
-                        Vec::new()
-                    }
-                }
-                Err(e) => {
-                    ppfmt.warningf(&format!(
-                        "Failed to get local {} address: {e}",
-                        ip_type.describe()
-                    ));
-                    Vec::new()
-                }
-            },
-            Err(e) => {
-                ppfmt.warningf(&format!(
-                    "Failed to detect local {} address: {e}",
-                    ip_type.describe()
-                ));
-                Vec::new()
-            }
-        },
+        Ok(socket) => socket,
         Err(e) => {
             ppfmt.warningf(&format!(
                 "Failed to bind socket for {} detection: {e}",
                 ip_type.describe()
             ));
-            Vec::new()
+            return DetectionOutcome::Failed;
+        }
+    };
+
+    if let Err(e) = socket.connect(target) {
+        if is_definitive_no_route_error(&e) {
+            return DetectionOutcome::NoIp;
+        }
+        ppfmt.warningf(&format!(
+            "Failed to detect local {} address: {e}",
+            ip_type.describe()
+        ));
+        return DetectionOutcome::Failed;
+    }
+
+    match socket.local_addr() {
+        Ok(addr) => {
+            let ip = addr.ip();
+            if matches_ip_type(&ip, ip_type) && is_global(&ip) {
+                DetectionOutcome::Ips(vec![ip])
+            } else {
+                DetectionOutcome::NoIp
+            }
+        }
+        Err(e) => {
+            ppfmt.warningf(&format!(
+                "Failed to get local {} address: {e}",
+                ip_type.describe()
+            ));
+            DetectionOutcome::Failed
         }
     }
 }
 
 // --- Local Interface ---
 
-fn detect_local_iface(interface: &str, ip_type: IpType, ppfmt: &PP) -> Vec<IpAddr> {
+fn detect_local_iface(interface: &str, ip_type: IpType, ppfmt: &PP) -> DetectionOutcome {
     match if_addrs::get_if_addrs() {
         Ok(addrs) => {
             let mut ips: Vec<IpAddr> = addrs
@@ -490,12 +695,14 @@ fn detect_local_iface(interface: &str, ip_type: IpType, ppfmt: &PP) -> Vec<IpAdd
                     "No global {} address found on interface {interface}",
                     ip_type.describe()
                 ));
+                DetectionOutcome::NoIp
+            } else {
+                DetectionOutcome::Ips(ips)
             }
-            ips
         }
         Err(e) => {
             ppfmt.warningf(&format!("Failed to list network interfaces: {e}"));
-            Vec::new()
+            DetectionOutcome::Failed
         }
     }
 }
@@ -518,30 +725,42 @@ struct IfInet6Address {
     interface: String,
 }
 
-fn detect_stable_local_iface(interface: &str, ip_type: IpType, ppfmt: &PP) -> Vec<IpAddr> {
+fn detect_stable_local_iface(interface: &str, ip_type: IpType, ppfmt: &PP) -> DetectionOutcome {
     if ip_type == IpType::V4 {
         return detect_local_iface(interface, ip_type, ppfmt);
     }
 
-    let contents = match fs::read_to_string(IF_INET6_PATH) {
+    detect_stable_local_iface_from_path(Path::new(IF_INET6_PATH), interface, ppfmt)
+}
+
+fn detect_stable_local_iface_from_path(
+    path: &Path,
+    interface: &str,
+    ppfmt: &PP,
+) -> DetectionOutcome {
+    let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) => {
             ppfmt.warningf(&format!(
-                "Failed to read {IF_INET6_PATH} for stable IPv6 detection: {e}"
+                "Failed to read {} for stable IPv6 detection: {e}",
+                path.display()
             ));
-            return Vec::new();
+            return DetectionOutcome::Failed;
         }
     };
 
-    let ip = stable_ipv6_addresses_from_if_inet6(&contents, interface)
+    match stable_ipv6_addresses_from_if_inet6(&contents, interface)
         .into_iter()
-        .next();
-    if ip.is_none() {
-        ppfmt.warningf(&format!(
-            "No stable global IPv6 address found on interface {interface}"
-        ));
+        .next()
+    {
+        Some(ip) => DetectionOutcome::Ips(vec![IpAddr::V6(ip)]),
+        None => {
+            ppfmt.warningf(&format!(
+                "No stable global IPv6 address found on interface {interface}"
+            ));
+            DetectionOutcome::NoIp
+        }
     }
-    ip.into_iter().map(IpAddr::V6).collect()
 }
 
 fn stable_ipv6_addresses_from_if_inet6(contents: &str, interface: &str) -> Vec<Ipv6Addr> {
@@ -600,32 +819,57 @@ fn parse_if_inet6_line(line: &str) -> Option<IfInet6Address> {
 // --- Plain text HTTP providers ---
 
 async fn detect_plain_text_ip(
+    client: &Client,
     url: &str,
     source: &str,
     ip_type: IpType,
     timeout: Duration,
     ppfmt: &PP,
-) -> Vec<IpAddr> {
-    // A user-supplied echo endpoint is usually dual-stack, so without pinning
-    // an IPv6 lookup can come back over IPv4 and report the wrong address.
-    let client = build_split_client(ip_type, timeout, ppfmt);
-    match client.get(url).timeout(timeout).send().await {
-        Ok(resp) => {
-            if let Ok(body) = resp.text().await
-                && let Ok(ip) = body.trim().parse::<IpAddr>()
-                && validate_detected_ip(&ip, ip_type, ppfmt)
-            {
-                return vec![ip];
-            }
-        }
+) -> DetectionOutcome {
+    let resp = match client.get(url).timeout(timeout).send().await {
+        Ok(resp) => resp,
         Err(e) => {
             ppfmt.warningf(&format!(
                 "{} not detected via {source}: {e}",
                 ip_type.describe()
             ));
+            return DetectionOutcome::Failed;
+        }
+    };
+
+    if !resp.status().is_success() {
+        ppfmt.warningf(&format!(
+            "{} detection via {source} returned HTTP {}",
+            ip_type.describe(),
+            resp.status()
+        ));
+        return DetectionOutcome::Failed;
+    }
+
+    let body = match resp.text().await {
+        Ok(body) => body,
+        Err(e) => {
+            ppfmt.warningf(&format!(
+                "Failed to read {} response from {source}: {e}",
+                ip_type.describe()
+            ));
+            return DetectionOutcome::Failed;
+        }
+    };
+
+    let trimmed = body.trim();
+    match trimmed.parse::<IpAddr>() {
+        Ok(ip) if validate_detected_ip(&ip, ip_type, ppfmt) => DetectionOutcome::Ips(vec![ip]),
+        Ok(_) => DetectionOutcome::Failed,
+        Err(_) => {
+            ppfmt.warningf(&format!(
+                "{} detection via {source} returned invalid IP '{}'",
+                ip_type.describe(),
+                truncate_for_log(trimmed, 64)
+            ));
+            DetectionOutcome::Failed
         }
     }
-    Vec::new()
 }
 
 // --- Helpers ---
@@ -713,6 +957,10 @@ fn is_global_v6(ip: &Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
 
     #[test]
     fn test_parse_trace_ip() {
@@ -761,6 +1009,12 @@ mod tests {
     }
 
     #[test]
+    fn test_provider_parse_rejects_empty_literal() {
+        assert!(ProviderType::parse("literal:").is_err());
+        assert!(ProviderType::parse("literal: , ").is_err());
+    }
+
+    #[test]
     fn test_provider_parse_local_iface() {
         match ProviderType::parse("local.iface:eth0").unwrap() {
             ProviderType::LocalIface { interface } => {
@@ -768,8 +1022,11 @@ mod tests {
             }
             _ => panic!("Expected LocalIface provider"),
         }
+        assert!(ProviderType::parse("local.iface:").is_err());
+        assert!(ProviderType::parse("local.iface:   ").is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_provider_parse_stable_local_iface() {
         match ProviderType::parse("local.iface.stable:eth0").unwrap() {
@@ -778,6 +1035,8 @@ mod tests {
             }
             _ => panic!("Expected StableLocalIface provider"),
         }
+        assert!(ProviderType::parse("local.iface.stable:").is_err());
+        assert!(ProviderType::parse("local.iface.stable:   ").is_err());
     }
 
     #[test]
@@ -797,60 +1056,45 @@ mod tests {
         let name = b"\x06whoami\x0Acloudflare\x00";
         let query = build_dns_query(name, 16, 3);
 
-        // Header is 12 bytes
         assert!(query.len() >= 12);
-
-        // Flags: 0x0100 (standard query, RD=1)
         assert_eq!(query[2], 0x01);
         assert_eq!(query[3], 0x00);
-
-        // QDCOUNT = 1
         assert_eq!(u16::from_be_bytes([query[4], query[5]]), 1);
-
-        // ANCOUNT, NSCOUNT, ARCOUNT = 0
         assert_eq!(u16::from_be_bytes([query[6], query[7]]), 0);
         assert_eq!(u16::from_be_bytes([query[8], query[9]]), 0);
         assert_eq!(u16::from_be_bytes([query[10], query[11]]), 0);
 
-        // After 12-byte header, the name bytes should be present
         let name_start = 12;
         let name_end = name_start + name.len();
         assert_eq!(&query[name_start..name_end], name);
 
-        // Then QTYPE and QCLASS
         let qtype = u16::from_be_bytes([query[name_end], query[name_end + 1]]);
         let qclass = u16::from_be_bytes([query[name_end + 2], query[name_end + 3]]);
         assert_eq!(qtype, 16);
         assert_eq!(qclass, 3);
-
-        // Total length: 12 + name.len() + 4
         assert_eq!(query.len(), 12 + name.len() + 4);
     }
 
     // ---- parse_dns_txt_response ----
 
-    /// Helper: build a minimal valid DNS TXT response
     fn build_test_dns_response(txt: &str) -> Vec<u8> {
         let mut data = Vec::new();
-        // Header (12 bytes)
-        data.extend_from_slice(&[0x00, 0x01]); // ID
-        data.extend_from_slice(&[0x81, 0x00]); // Flags: QR=1, RD=1, RCODE=0
-        data.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
-        data.extend_from_slice(&[0x00, 0x01]); // ANCOUNT=1
-        data.extend_from_slice(&[0x00, 0x00]); // NSCOUNT=0
-        data.extend_from_slice(&[0x00, 0x00]); // ARCOUNT=0
-        // Question section: name = \x04test\x00
+        data.extend_from_slice(&[0x00, 0x01]);
+        data.extend_from_slice(&[0x81, 0x00]);
+        data.extend_from_slice(&[0x00, 0x01]);
+        data.extend_from_slice(&[0x00, 0x01]);
+        data.extend_from_slice(&[0x00, 0x00]);
+        data.extend_from_slice(&[0x00, 0x00]);
         data.extend_from_slice(b"\x04test\x00");
-        data.extend_from_slice(&[0x00, 0x10]); // QTYPE=TXT
-        data.extend_from_slice(&[0x00, 0x01]); // QCLASS=IN
-        // Answer section: name pointer to offset 12
-        data.extend_from_slice(&[0xC0, 0x0C]); // pointer to question name
-        data.extend_from_slice(&[0x00, 0x10]); // TYPE=TXT
-        data.extend_from_slice(&[0x00, 0x01]); // CLASS=IN
-        data.extend_from_slice(&[0x00, 0x00, 0x00, 0x3C]); // TTL=60
+        data.extend_from_slice(&[0x00, 0x10]);
+        data.extend_from_slice(&[0x00, 0x01]);
+        data.extend_from_slice(&[0xC0, 0x0C]);
+        data.extend_from_slice(&[0x00, 0x10]);
+        data.extend_from_slice(&[0x00, 0x01]);
+        data.extend_from_slice(&[0x00, 0x00, 0x00, 0x3C]);
         let rdlength = (1 + txt.len()) as u16;
-        data.extend_from_slice(&rdlength.to_be_bytes()); // RDLENGTH
-        data.push(txt.len() as u8); // TXT string length
+        data.extend_from_slice(&rdlength.to_be_bytes());
+        data.push(txt.len() as u8);
         data.extend_from_slice(txt.as_bytes());
         data
     }
@@ -858,99 +1102,55 @@ mod tests {
     #[test]
     fn test_parse_dns_txt_response_valid() {
         let data = build_test_dns_response("203.0.113.42");
-        let result = parse_dns_txt_response(&data);
-        assert_eq!(result, Some("203.0.113.42".to_string()));
+        assert_eq!(
+            parse_dns_txt_response(&data),
+            Some("203.0.113.42".to_string())
+        );
     }
 
     #[test]
     fn test_parse_dns_txt_response_strips_quotes() {
         let data = build_test_dns_response("\"1.2.3.4\"");
-        let result = parse_dns_txt_response(&data);
-        assert_eq!(result, Some("1.2.3.4".to_string()));
+        assert_eq!(parse_dns_txt_response(&data), Some("1.2.3.4".to_string()));
     }
 
     #[test]
-    fn test_parse_dns_txt_response_empty() {
-        let result = parse_dns_txt_response(&[]);
-        assert_eq!(result, None);
-    }
+    fn test_parse_dns_txt_response_rejects_malformed_inputs() {
+        assert_eq!(parse_dns_txt_response(&[]), None);
+        assert_eq!(parse_dns_txt_response(&[0u8; 11]), None);
 
-    #[test]
-    fn test_parse_dns_txt_response_too_short() {
-        let result = parse_dns_txt_response(&[0u8; 11]);
-        assert_eq!(result, None);
-    }
+        let mut not_response = build_test_dns_response("1.2.3.4");
+        not_response[2] = 0x01;
+        assert_eq!(parse_dns_txt_response(&not_response), None);
 
-    #[test]
-    fn test_parse_dns_txt_response_not_response() {
-        // QR bit not set (byte 2 bit 7 = 0)
-        let mut data = build_test_dns_response("1.2.3.4");
-        data[2] = 0x01; // clear QR bit
-        assert_eq!(parse_dns_txt_response(&data), None);
-    }
+        let mut nxdomain = build_test_dns_response("1.2.3.4");
+        nxdomain[3] = 0x03;
+        assert_eq!(parse_dns_txt_response(&nxdomain), None);
 
-    #[test]
-    fn test_parse_dns_txt_response_nonzero_rcode() {
-        let mut data = build_test_dns_response("1.2.3.4");
-        data[3] = 0x03; // RCODE = NXDOMAIN
-        assert_eq!(parse_dns_txt_response(&data), None);
-    }
+        let mut zero_answers = build_test_dns_response("1.2.3.4");
+        zero_answers[6] = 0x00;
+        zero_answers[7] = 0x00;
+        assert_eq!(parse_dns_txt_response(&zero_answers), None);
 
-    #[test]
-    fn test_parse_dns_txt_response_zero_ancount() {
-        let mut data = build_test_dns_response("1.2.3.4");
-        data[6] = 0x00;
-        data[7] = 0x00; // ANCOUNT = 0
-        assert_eq!(parse_dns_txt_response(&data), None);
-    }
-
-    #[test]
-    fn test_parse_dns_txt_response_pointer_compressed_name() {
-        // The build_test_dns_response already uses pointer compression in the answer name
-        let data = build_test_dns_response("10.0.0.1");
-        // Verify it parses correctly with pointer compression
-        assert_eq!(parse_dns_txt_response(&data), Some("10.0.0.1".to_string()));
+        // txt_len claiming more bytes than rdlength must be rejected.
+        let mut bad_txt_len = build_test_dns_response("1.2.3.4");
+        let txt_len_index = bad_txt_len.len() - "1.2.3.4".len() - 1;
+        bad_txt_len[txt_len_index] = 200;
+        assert_eq!(parse_dns_txt_response(&bad_txt_len), None);
     }
 
     // ---- skip_dns_name ----
 
     #[test]
-    fn test_skip_dns_name_normal_labels() {
-        // \x03www\x07example\x03com\x00
+    fn test_skip_dns_name_cases() {
         let data = b"\x03www\x07example\x03com\x00";
-        let result = skip_dns_name(data, 0);
-        assert_eq!(result, Some(data.len()));
+        assert_eq!(skip_dns_name(data, 0), Some(data.len()));
+        assert_eq!(skip_dns_name(&[0xC0, 0x0C], 0), Some(2));
+        assert_eq!(skip_dns_name(&[0xC0], 0), None);
+        assert_eq!(skip_dns_name(&[0x40, 0x00], 0), None);
+        assert_eq!(skip_dns_name(&[], 0), None);
+        assert_eq!(skip_dns_name(&[0x00], 0), Some(1));
     }
-
-    #[test]
-    fn test_skip_dns_name_pointer() {
-        // A pointer: 0xC0 0x0C
-        let data = [0xC0, 0x0C];
-        let result = skip_dns_name(&data, 0);
-        assert_eq!(result, Some(2));
-    }
-
-    #[test]
-    fn test_skip_dns_name_empty_input() {
-        let result = skip_dns_name(&[], 0);
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn test_skip_dns_name_root() {
-        // Root name: just \x00
-        let data = [0x00];
-        let result = skip_dns_name(&data, 0);
-        assert_eq!(result, Some(1));
-    }
-
-    // ---- detect_cloudflare_trace with wiremock ----
-
-    use crate::pp::PP;
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
-    };
 
     // ---- trace URL constants ----
 
@@ -963,14 +1163,14 @@ mod tests {
         );
     }
 
-    // ---- FilteredResolver + build_split_client ----
+    // ---- FilteredResolver + build_split_client (offline-safe) ----
 
     #[tokio::test]
-    async fn test_filtered_resolver_v4() {
+    async fn test_filtered_resolver_v4_localhost() {
         let resolver = FilteredResolver {
             ip_type: IpType::V4,
         };
-        let name: Name = "cloudflare.com".parse().unwrap();
+        let name: Name = "localhost".parse().unwrap();
         let addrs: Vec<SocketAddr> = resolver
             .resolve(name)
             .await
@@ -983,13 +1183,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_filtered_resolver_v6() {
+    async fn test_filtered_resolver_v6_localhost() {
         let resolver = FilteredResolver {
             ip_type: IpType::V6,
         };
-        let name: Name = "cloudflare.com".parse().unwrap();
-        // IPv6 may not be available in all test environments, so we just
-        // verify the resolver doesn't panic and returns only v6 if any.
+        let name: Name = "localhost".parse().unwrap();
         if let Ok(addrs) = resolver.resolve(name).await {
             for addr in addrs {
                 assert!(addr.is_ipv6(), "all addresses should be IPv6, got {addr}");
@@ -998,15 +1196,10 @@ mod tests {
     }
 
     #[test]
-    fn test_build_split_client_v4() {
-        let client = build_split_client(IpType::V4, Duration::from_secs(5), &PP::default_pp());
-        drop(client);
-    }
-
-    #[test]
-    fn test_build_split_client_v6() {
-        let client = build_split_client(IpType::V6, Duration::from_secs(5), &PP::default_pp());
-        drop(client);
+    fn test_build_split_client() {
+        crate::init_crypto();
+        assert!(build_split_client(IpType::V4, Duration::from_secs(5)).is_ok());
+        assert!(build_split_client(IpType::V6, Duration::from_secs(5)).is_ok());
     }
 
     /// The point of the split client: a dual-stack hostname must only be
@@ -1036,16 +1229,15 @@ mod tests {
         let port = server.address().port();
         let url = format!("http://localhost:{port}/my-ip");
         let timeout = Duration::from_secs(5);
-        let ppfmt = PP::default_pp();
 
-        let v4 = build_split_client(IpType::V4, timeout, &ppfmt);
+        let v4 = build_split_client(IpType::V4, timeout).unwrap();
         let reached = v4.get(&url).timeout(timeout).send().await;
         assert!(
             reached.is_ok(),
             "V4-pinned client should reach the IPv4 listener"
         );
 
-        let v6 = build_split_client(IpType::V6, timeout, &ppfmt);
+        let v6 = build_split_client(IpType::V6, timeout).unwrap();
         let blocked = v6.get(&url).timeout(timeout).send().await;
         assert!(
             blocked.is_err(),
@@ -1053,119 +1245,136 @@ mod tests {
         );
     }
 
-    // ---- detect_ipify with wiremock ----
+    // ---- detect_plain_text_ip & Custom URL providers with wiremock ----
 
     #[tokio::test]
-    async fn test_detect_ipify_v4() {
+    async fn test_detect_plain_text_v4_and_v6() {
         let server = MockServer::start().await;
-
         Mock::given(method("GET"))
-            .and(path("/"))
+            .and(path("/v4"))
             .respond_with(ResponseTemplate::new(200).set_body_string("93.184.216.34\n"))
             .mount(&server)
             .await;
-
-        let ppfmt = PP::default_pp();
-        let timeout = Duration::from_secs(5);
-
-        // Exercise the same implementation as ipify against a local endpoint.
-        let result =
-            detect_plain_text_ip(&server.uri(), "ipify", IpType::V4, timeout, &ppfmt).await;
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "93.184.216.34".parse::<IpAddr>().unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_detect_ipify_v6() {
-        let server = MockServer::start().await;
-
         Mock::given(method("GET"))
-            .and(path("/"))
+            .and(path("/v6"))
             .respond_with(ResponseTemplate::new(200).set_body_string("2606:4700:4700::1111\n"))
             .mount(&server)
             .await;
 
         let ppfmt = PP::default_pp();
         let timeout = Duration::from_secs(5);
+        let client = crate::test_client();
 
-        let result =
-            detect_plain_text_ip(&server.uri(), "ipify", IpType::V6, timeout, &ppfmt).await;
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "2606:4700:4700::1111".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            detect_plain_text_ip(
+                &client,
+                &format!("{}/v4", server.uri()),
+                "ipify",
+                IpType::V4,
+                timeout,
+                &ppfmt
+            )
+            .await,
+            DetectionOutcome::Ips(vec!["93.184.216.34".parse().unwrap()])
+        );
+        assert_eq!(
+            detect_plain_text_ip(
+                &client,
+                &format!("{}/v6", server.uri()),
+                "ipify",
+                IpType::V6,
+                timeout,
+                &ppfmt
+            )
+            .await,
+            DetectionOutcome::Ips(vec!["2606:4700:4700::1111".parse().unwrap()])
+        );
     }
 
-    // ---- Custom URL providers with wiremock ----
-
     #[tokio::test]
-    async fn test_detect_custom_url_success() {
+    async fn test_detect_custom_url_success_and_failures() {
         let server = MockServer::start().await;
-
         Mock::given(method("GET"))
-            .and(path("/my-ip"))
+            .and(path("/ok"))
             .respond_with(ResponseTemplate::new(200).set_body_string("93.184.216.34"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/private"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("10.0.0.1"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/http-error"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("93.184.216.34"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/garbage"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>oops</html>"))
             .mount(&server)
             .await;
 
         let ppfmt = PP::default_pp();
         let timeout = Duration::from_secs(5);
-        let url = format!("{}/my-ip", server.uri());
+        let clients = ProviderClients::for_tests();
 
-        let result = ProviderType::CustomURL { url }
-            .detect_ips(IpType::V4, timeout, &ppfmt)
+        let ok = ProviderType::CustomURL {
+            url: format!("{}/ok", server.uri()),
+        }
+        .detect(IpType::V4, timeout, &clients, &ppfmt)
+        .await;
+        assert_eq!(
+            ok,
+            DetectionOutcome::Ips(vec!["93.184.216.34".parse().unwrap()])
+        );
+
+        let wrong_family = ProviderType::CustomURL {
+            url: format!("{}/ok", server.uri()),
+        }
+        .detect(IpType::V6, timeout, &clients, &ppfmt)
+        .await;
+        assert_eq!(wrong_family, DetectionOutcome::Failed);
+
+        for endpoint in ["/private", "/http-error", "/garbage"] {
+            let outcome = ProviderType::CustomURL {
+                url: format!("{}{endpoint}", server.uri()),
+            }
+            .detect(IpType::V4, timeout, &clients, &ppfmt)
             .await;
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], "93.184.216.34".parse::<IpAddr>().unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_detect_custom_url_wrong_ip_type() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/my-ip"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("93.184.216.34"))
-            .mount(&server)
-            .await;
-
-        let ppfmt = PP::default_pp();
-        let timeout = Duration::from_secs(5);
-        let url = format!("{}/my-ip", server.uri());
-
-        // 93.184.216.34 is IPv4 but we ask for V6 -> empty
-        let result = ProviderType::CustomURL { url }
-            .detect_ips(IpType::V6, timeout, &ppfmt)
-            .await;
-        assert!(result.is_empty());
+            assert_eq!(
+                outcome,
+                DetectionOutcome::Failed,
+                "{endpoint} should fail detection"
+            );
+        }
     }
 
     // ---- validate_detected_ip ----
-    // These cover is_global_v4 / is_global_v6 too: validate_detected_ip is the
-    // only caller and adds just the address-family check on top.
 
-    /// Every range that must never be published, per family.
     #[test]
     fn test_validate_detected_ip_rejects_non_global_ranges() {
         let ppfmt = PP::default_pp();
 
         for address in [
-            "10.0.0.1",        // private 10/8
-            "172.16.0.1",      // private 172.16/12
-            "192.168.1.1",     // private 192.168/16
-            "127.0.0.1",       // loopback
-            "0.0.0.0",         // unspecified
-            "169.254.0.1",     // link-local
-            "192.0.2.1",       // documentation 192.0.2.0/24
-            "198.51.100.1",    // documentation 198.51.100.0/24
-            "203.0.113.1",     // documentation 203.0.113.0/24
-            "224.0.0.1",       // multicast 224.0.0.0/4
-            "239.255.255.250", // multicast, upper end
-            "240.0.0.1",       // reserved 240.0.0.0/4
-            "255.255.255.255", // broadcast, inside the reserved block
-            "198.18.0.1",      // benchmarking 198.18.0.0/15
-            "198.19.255.254",  // benchmarking, upper end
-            "100.64.0.1",      // CGNAT 100.64.0.0/10
-            "100.127.255.254", // CGNAT, upper end
-            "192.0.0.1",       // IETF protocol assignments 192.0.0.0/24
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.0.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "198.19.255.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.0.1",
         ] {
             assert!(
                 !validate_detected_ip(&address.parse().unwrap(), IpType::V4, &ppfmt),
@@ -1174,14 +1383,14 @@ mod tests {
         }
 
         for address in [
-            "::1",              // loopback
-            "::",               // unspecified
-            "fe80::1",          // link-local fe80::/10
-            "fc00::1",          // unique local fc00::/7
-            "fd00::1",          // unique local, second half
-            "ff02::1",          // multicast
-            "2001:db8::1",      // documentation 2001:db8::/32
-            "::ffff:192.0.2.1", // IPv4-mapped, never valid in a AAAA record
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd00::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:192.0.2.1",
         ] {
             assert!(
                 !validate_detected_ip(&address.parse().unwrap(), IpType::V6, &ppfmt),
@@ -1190,8 +1399,6 @@ mod tests {
         }
     }
 
-    /// Public addresses, including ones just outside each rejected block, so the
-    /// bounds don't reject legitimate traffic.
     #[test]
     fn test_validate_detected_ip_accepts_global_addresses() {
         let ppfmt = PP::default_pp();
@@ -1200,12 +1407,12 @@ mod tests {
             "8.8.8.8",
             "1.1.1.1",
             "93.184.216.34",
-            "223.255.255.255", // just below multicast 224.0.0.0/4
-            "198.17.255.255",  // just below benchmarking 198.18.0.0/15
-            "198.20.0.1",      // just above benchmarking
-            "100.63.255.255",  // just below CGNAT 100.64.0.0/10
-            "100.128.0.1",     // just above CGNAT
-            "192.0.1.1",       // just above 192.0.0.0/24
+            "223.255.255.255",
+            "198.17.255.255",
+            "198.20.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "192.0.1.1",
         ] {
             assert!(
                 validate_detected_ip(&address.parse().unwrap(), IpType::V4, &ppfmt),
@@ -1213,10 +1420,7 @@ mod tests {
             );
         }
 
-        for address in [
-            "2606:4700:4700::1111",
-            "2001:db9::1", // just above documentation 2001:db8::/32
-        ] {
+        for address in ["2606:4700:4700::1111", "2001:db9::1"] {
             assert!(
                 validate_detected_ip(&address.parse().unwrap(), IpType::V6, &ppfmt),
                 "{address} should be accepted"
@@ -1224,7 +1428,6 @@ mod tests {
         }
     }
 
-    /// An address of the wrong family is rejected even when globally routable.
     #[test]
     fn test_validate_detected_ip_rejects_wrong_family() {
         let ppfmt = PP::default_pp();
@@ -1240,40 +1443,29 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_detect_custom_url_rejects_private_ip() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/my-ip"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("10.0.0.1"))
-            .mount(&server)
-            .await;
-
-        let ppfmt = PP::default_pp();
-        let timeout = Duration::from_secs(5);
-        let url = format!("{}/my-ip", server.uri());
-
-        let result = ProviderType::CustomURL { url }
-            .detect_ips(IpType::V4, timeout, &ppfmt)
-            .await;
-        assert!(result.is_empty());
-    }
-
     // ---- detect_local ----
 
     #[test]
-    fn test_detect_local_returns_results_or_empty() {
+    fn test_detect_local_returns_valid_outcome() {
         let ppfmt = PP::default_pp();
-        // detect_local may return an IP or an empty vec depending on environment
-        let result_v4 = detect_local(IpType::V4, &ppfmt);
-        for ip in &result_v4 {
-            assert!(ip.is_ipv4());
+        if let DetectionOutcome::Ips(ips) = detect_local(IpType::V4, &ppfmt) {
+            assert!(ips.iter().all(|ip| ip.is_ipv4()));
         }
-        let result_v6 = detect_local(IpType::V6, &ppfmt);
-        for ip in &result_v6 {
-            assert!(ip.is_ipv6());
+        if let DetectionOutcome::Ips(ips) = detect_local(IpType::V6, &ppfmt) {
+            assert!(ips.iter().all(|ip| ip.is_ipv6()));
         }
+    }
+
+    /// A missing or unreadable /proc/net/if_inet6 must return Failed rather
+    /// than NoIp so delete_on_failure does not wipe existing records.
+    #[test]
+    fn test_stable_local_iface_missing_proc_file_returns_failed() {
+        let outcome = detect_stable_local_iface_from_path(
+            Path::new("/nonexistent/ipflare/if_inet6"),
+            "eth0",
+            &PP::new(true),
+        );
+        assert_eq!(outcome, DetectionOutcome::Failed);
     }
 
     // ---- filter_ips_by_type ----
@@ -1315,8 +1507,6 @@ mod tests {
 
     #[test]
     fn test_stable_ipv6_addresses_from_if_inet6_filters_privacy_addresses() {
-        // Uses a globally routable prefix: 2001:db8::/32 is documentation and is
-        // now rejected as non-global, which would mask the flag filtering here.
         let contents = "\
 26064700470000015555666677778888 03 40 00 01   eth0
 26064700470000010000000000003486 03 80 00 00   eth0
@@ -1342,74 +1532,47 @@ fdaa149d3b9900000000000000000001 0a 40 00 82 br-990e55930a86
     // ---- ProviderType::parse error cases ----
 
     #[test]
-    fn test_provider_parse_invalid_url_scheme() {
-        let result = ProviderType::parse("url:ftp://example.com");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("http or https"));
+    fn test_provider_parse_errors() {
+        assert!(
+            ProviderType::parse("url:ftp://example.com")
+                .unwrap_err()
+                .contains("http or https")
+        );
+        assert!(
+            ProviderType::parse("literal:not_an_ip")
+                .unwrap_err()
+                .contains("Invalid IP")
+        );
+        assert!(
+            ProviderType::parse("totally_unknown")
+                .unwrap_err()
+                .contains("Unknown provider")
+        );
     }
-
-    #[test]
-    fn test_provider_parse_invalid_literal_ip() {
-        let result = ProviderType::parse("literal:not_an_ip");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid IP"));
-    }
-
-    #[test]
-    fn test_provider_parse_unknown() {
-        let result = ProviderType::parse("totally_unknown");
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Unknown provider"));
-    }
-
-    // ---- ProviderType::Literal - detect_ips filters by ip_type ----
 
     #[tokio::test]
-    async fn test_literal_detect_ips_filters_v4() {
-        let provider = ProviderType::Literal {
-            ips: vec![
-                "1.2.3.4".parse().unwrap(),
-                "::1".parse().unwrap(),
-                "5.6.7.8".parse().unwrap(),
-            ],
+    async fn test_literal_and_none_outcomes() {
+        let ppfmt = PP::default_pp();
+        let timeout = Duration::from_secs(5);
+        let clients = ProviderClients::for_tests();
+
+        let literal = ProviderType::Literal {
+            ips: vec!["1.2.3.4".parse().unwrap(), "5.6.7.8".parse().unwrap()],
         };
-        let ppfmt = PP::default_pp();
-        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            literal.detect(IpType::V4, timeout, &clients, &ppfmt).await,
+            DetectionOutcome::Ips(vec!["1.2.3.4".parse().unwrap(), "5.6.7.8".parse().unwrap()])
+        );
+        assert_eq!(
+            literal.detect(IpType::V6, timeout, &clients, &ppfmt).await,
+            DetectionOutcome::NoIp
+        );
 
-        let result = provider.detect_ips(IpType::V4, timeout, &ppfmt).await;
-        assert_eq!(result.len(), 2);
-        assert!(result.iter().all(|ip| ip.is_ipv4()));
-    }
-
-    #[tokio::test]
-    async fn test_literal_detect_ips_filters_v6() {
-        let provider = ProviderType::Literal {
-            ips: vec![
-                "1.2.3.4".parse().unwrap(),
-                "::1".parse().unwrap(),
-                "2001:db8::1".parse().unwrap(),
-            ],
-        };
-        let ppfmt = PP::default_pp();
-        let timeout = Duration::from_secs(5);
-
-        let result = provider.detect_ips(IpType::V6, timeout, &ppfmt).await;
-        assert_eq!(result.len(), 2);
-        assert!(result.iter().all(|ip| ip.is_ipv6()));
-    }
-
-    // ---- ProviderType::None - detect_ips returns empty ----
-
-    #[tokio::test]
-    async fn test_none_detect_ips_returns_empty() {
-        let provider = ProviderType::None;
-        let ppfmt = PP::default_pp();
-        let timeout = Duration::from_secs(5);
-
-        let result_v4 = provider.detect_ips(IpType::V4, timeout, &ppfmt).await;
-        assert!(result_v4.is_empty());
-
-        let result_v6 = provider.detect_ips(IpType::V6, timeout, &ppfmt).await;
-        assert!(result_v6.is_empty());
+        assert_eq!(
+            ProviderType::None
+                .detect(IpType::V4, timeout, &clients, &ppfmt)
+                .await,
+            DetectionOutcome::NoIp
+        );
     }
 }

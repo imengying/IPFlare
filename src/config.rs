@@ -1,22 +1,23 @@
 use crate::cloudflare::{Auth, Ttl, WAFList};
 use crate::domain;
-use crate::notifier::{BarkNotifier, Notifier, TelegramNotifier};
+use crate::notifier::{BarkNotifier, Notifier, TelegramNotifier, WebhookNotifier};
 use crate::pp::PP;
 use crate::provider::{IpType, ProviderType};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
-const CONFIG_FILE: &str = "config.json";
 const DEFAULT_BARK_SERVER: &str = "https://api.day.app";
 
-/// Runtime configuration after parsing and validating `config.json`.
+/// Runtime configuration after parsing and validating the JSON config file.
 pub struct AppConfig {
     pub auth: Auth,
-    pub account_id: String,
-    pub zone_id: String,
-    pub providers: HashMap<IpType, ProviderType>,
-    pub domains: HashMap<IpType, Vec<String>>,
+    pub account_id: Option<String>,
+    pub zone_id: Option<String>,
+    pub providers: BTreeMap<IpType, ProviderType>,
+    pub domains: BTreeMap<IpType, Vec<String>>,
     pub waf_lists: Vec<WAFList>,
     pub update_cron: CronSchedule,
     pub update_on_start: bool,
@@ -36,6 +37,7 @@ pub struct AppConfig {
     pub name: Option<String>,
     pub telegram: Option<TelegramConfig>,
     pub bark: Option<BarkConfig>,
+    pub webhook: Option<WebhookConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -57,6 +59,15 @@ pub struct BarkConfig {
     pub group: Option<String>,
 }
 
+/// Generic HTTP JSON webhook configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConfig {
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum CronSchedule {
     Every(Duration),
@@ -76,8 +87,10 @@ impl CronSchedule {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     api_token: String,
-    account_id: String,
-    zone_id: String,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    zone_id: Option<String>,
     #[serde(default)]
     domains: Vec<String>,
     #[serde(default)]
@@ -124,6 +137,8 @@ struct FileConfig {
     telegram: Option<TelegramConfig>,
     #[serde(default)]
     bark: Option<BarkConfig>,
+    #[serde(default)]
+    webhook: Option<WebhookConfig>,
 }
 
 fn default_true() -> bool {
@@ -227,14 +242,19 @@ fn clean_domains(values: Vec<String>, field: &str) -> Result<Vec<String>, String
     Ok(domains)
 }
 
-fn parse_resource_id(value: &str, field: &str) -> Result<String, String> {
-    let value = value.trim();
+fn parse_optional_resource_id(
+    value: Option<String>,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let Some(value) = non_empty(value) else {
+        return Ok(None);
+    };
     if value.len() != 32 || !value.chars().all(|character| character.is_ascii_hexdigit()) {
         return Err(format!(
             "{field} must be a 32-character hexadecimal Cloudflare ID"
         ));
     }
-    Ok(value.to_ascii_lowercase())
+    Ok(Some(value.to_ascii_lowercase()))
 }
 
 fn parse_telegram(config: Option<TelegramConfig>) -> Result<Option<TelegramConfig>, String> {
@@ -257,6 +277,15 @@ fn default_bark_server() -> String {
     DEFAULT_BARK_SERVER.to_string()
 }
 
+fn validate_http_url(url: &str, field: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|error| format!("Invalid {field} URL '{url}': {error}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!("{field} must use http or https: {url}"));
+    }
+    Ok(url.to_string())
+}
+
 fn parse_bark(config: Option<BarkConfig>) -> Result<Option<BarkConfig>, String> {
     config
         .map(|config| {
@@ -271,12 +300,7 @@ fn parse_bark(config: Option<BarkConfig>) -> Result<Option<BarkConfig>, String> 
             let server = if server.is_empty() {
                 default_bark_server()
             } else {
-                let parsed = reqwest::Url::parse(server)
-                    .map_err(|error| format!("Invalid bark.server URL '{server}': {error}"))?;
-                if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                    return Err(format!("bark.server must use http or https: {server}"));
-                }
-                server.to_string()
+                validate_http_url(server, "bark.server")?
             };
 
             Ok(BarkConfig {
@@ -288,16 +312,42 @@ fn parse_bark(config: Option<BarkConfig>) -> Result<Option<BarkConfig>, String> 
         .transpose()
 }
 
-fn parse_config_content(content: &str, dry_run: bool) -> Result<AppConfig, String> {
+fn parse_webhook(config: Option<WebhookConfig>) -> Result<Option<WebhookConfig>, String> {
+    config
+        .map(|config| {
+            let url = config.url.trim();
+            if url.is_empty() {
+                return Err("webhook.url must not be empty".to_string());
+            }
+            let url = validate_http_url(url, "webhook.url")?;
+
+            let mut headers = BTreeMap::new();
+            for (key, value) in config.headers {
+                let key = key.trim().to_string();
+                let value = value.trim().to_string();
+                HeaderName::from_bytes(key.as_bytes())
+                    .map_err(|error| format!("Invalid webhook header name '{key}': {error}"))?;
+                HeaderValue::from_str(&value).map_err(|error| {
+                    format!("Invalid webhook header value for '{key}': {error}")
+                })?;
+                headers.insert(key, value);
+            }
+
+            Ok(WebhookConfig { url, headers })
+        })
+        .transpose()
+}
+
+fn parse_config_content(content: &str, source: &str, dry_run: bool) -> Result<AppConfig, String> {
     let file: FileConfig = serde_json::from_str(content)
-        .map_err(|error| format!("Error parsing {CONFIG_FILE}: {error}"))?;
+        .map_err(|error| format!("Error parsing {source}: {error}"))?;
 
     let api_token = file.api_token.trim();
     if api_token.is_empty() {
         return Err("api_token must not be empty".to_string());
     }
-    let account_id = parse_resource_id(&file.account_id, "account_id")?;
-    let zone_id = parse_resource_id(&file.zone_id, "zone_id")?;
+    let account_id = parse_optional_resource_id(file.account_id, "account_id")?;
+    let zone_id = parse_optional_resource_id(file.zone_id, "zone_id")?;
 
     let ipv4_provider = ProviderType::parse(&file.ipv4_provider)
         .map_err(|error| format!("Invalid ipv4_provider: {error}"))?;
@@ -305,24 +355,36 @@ fn parse_config_content(content: &str, dry_run: bool) -> Result<AppConfig, Strin
         .map_err(|error| format!("Invalid ipv6_provider: {error}"))?;
     let ipv4_enabled = !matches!(ipv4_provider, ProviderType::None);
     let ipv6_enabled = !matches!(ipv6_provider, ProviderType::None);
-    let mut providers = HashMap::new();
+    let mut providers = BTreeMap::new();
     if ipv4_enabled {
         providers.insert(IpType::V4, ipv4_provider);
     }
     if ipv6_enabled {
         providers.insert(IpType::V6, ipv6_provider);
     }
+    if providers.is_empty() {
+        return Err("No IP provider enabled; configure ipv4_provider or ipv6_provider".to_string());
+    }
 
     let shared_domains = clean_domains(file.domains, "domains")?;
+    let ipv4_only_domains = clean_domains(file.ipv4_domains, "ipv4_domains")?;
+    if !ipv4_only_domains.is_empty() && !ipv4_enabled {
+        return Err("ipv4_domains configured but ipv4_provider is disabled (none)".to_string());
+    }
+    let ipv6_only_domains = clean_domains(file.ipv6_domains, "ipv6_domains")?;
+    if !ipv6_only_domains.is_empty() && !ipv6_enabled {
+        return Err("ipv6_domains configured but ipv6_provider is disabled (none)".to_string());
+    }
+
     let mut ipv4_domains = shared_domains.clone();
-    ipv4_domains.extend(clean_domains(file.ipv4_domains, "ipv4_domains")?);
+    ipv4_domains.extend(ipv4_only_domains);
     ipv4_domains.sort();
     ipv4_domains.dedup();
     let mut ipv6_domains = shared_domains;
-    ipv6_domains.extend(clean_domains(file.ipv6_domains, "ipv6_domains")?);
+    ipv6_domains.extend(ipv6_only_domains);
     ipv6_domains.sort();
     ipv6_domains.dedup();
-    let mut domains = HashMap::new();
+    let mut domains = BTreeMap::new();
     if ipv4_enabled && !ipv4_domains.is_empty() {
         domains.insert(IpType::V4, ipv4_domains);
     }
@@ -330,15 +392,27 @@ fn parse_config_content(content: &str, dry_run: bool) -> Result<AppConfig, Strin
         domains.insert(IpType::V6, ipv6_domains);
     }
 
-    let waf_lists = clean_list(file.waf_lists)
-        .into_iter()
-        .map(|value| WAFList::new(&account_id, &value))
-        .collect::<Result<Vec<_>, _>>()?;
+    let raw_waf_lists = clean_list(file.waf_lists);
+    let waf_lists = if raw_waf_lists.is_empty() {
+        Vec::new()
+    } else {
+        let Some(ref account_id) = account_id else {
+            return Err("account_id is required when waf_lists is configured".to_string());
+        };
+        raw_waf_lists
+            .into_iter()
+            .map(|value| WAFList::new(account_id, &value))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
     if domains.is_empty() && waf_lists.is_empty() {
         return Err(
             "No update targets configured; add domains, ipv4_domains, ipv6_domains, or waf_lists"
                 .to_string(),
         );
+    }
+    if !domains.is_empty() && zone_id.is_none() {
+        return Err("zone_id is required when domains are configured".to_string());
     }
 
     let update_cron = parse_schedule(&file.schedule)?;
@@ -405,13 +479,15 @@ fn parse_config_content(content: &str, dry_run: bool) -> Result<AppConfig, Strin
         name: non_empty(file.name),
         telegram: parse_telegram(file.telegram)?,
         bark: parse_bark(file.bark)?,
+        webhook: parse_webhook(file.webhook)?,
     })
 }
 
-pub fn load_config(dry_run: bool) -> Result<AppConfig, String> {
-    let content = std::fs::read_to_string(CONFIG_FILE)
-        .map_err(|error| format!("Error reading {CONFIG_FILE}: {error}"))?;
-    parse_config_content(&content, dry_run)
+pub fn load_config(path: &Path, dry_run: bool) -> Result<AppConfig, String> {
+    let display = path.display().to_string();
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| format!("Error reading {display}: {error}"))?;
+    parse_config_content(&content, &display, dry_run)
 }
 
 /// Build the notifier from the configured channels. Every channel is optional
@@ -445,6 +521,18 @@ pub fn setup_notifier(config: &AppConfig, ppfmt: &PP) -> Notifier {
         }
     }
 
+    if let Some(webhook) = &config.webhook {
+        match WebhookNotifier::new(&webhook.url, &webhook.headers) {
+            Ok(client) => {
+                notifier = notifier.with_webhook(client);
+                ppfmt.infof("Notifications: Webhook");
+            }
+            Err(error) => {
+                ppfmt.warningf(&format!("Failed to setup Webhook notifications: {error}"));
+            }
+        }
+    }
+
     notifier
 }
 
@@ -454,8 +542,12 @@ pub fn print_config_summary(config: &AppConfig, ppfmt: &PP) {
     if let Some(name) = &config.name {
         inner.infof(&format!("Instance name: {name}"));
     }
-    inner.infof(&format!("Account ID: {}", config.account_id));
-    inner.infof(&format!("Zone ID: {}", config.zone_id));
+    if let Some(account_id) = &config.account_id {
+        inner.infof(&format!("Account ID: {account_id}"));
+    }
+    if let Some(zone_id) = &config.zone_id {
+        inner.infof(&format!("Zone ID: {zone_id}"));
+    }
 
     for ip_type in [IpType::V4, IpType::V6] {
         if let Some(domains) = config.domains.get(&ip_type) {
@@ -478,6 +570,9 @@ pub fn print_config_summary(config: &AppConfig, ppfmt: &PP) {
         inner.infof(&format!("WAF list: {}", waf_list.describe()));
     }
     inner.infof(&format!("TTL: {}", config.ttl.describe()));
+    if config.proxied && config.ttl != Ttl::AUTO {
+        inner.warningf("TTL is ignored while proxied is enabled (Cloudflare enforces auto TTL)");
+    }
     inner.infof(&format!("Schedule: {}", config.update_cron.describe()));
     if config.delete_on_stop {
         inner.infof("Delete on stop: enabled");
@@ -494,11 +589,14 @@ pub fn print_config_summary(config: &AppConfig, ppfmt: &PP) {
 mod tests {
     use super::*;
 
+    fn parse(content: &str) -> Result<AppConfig, String> {
+        parse_config_content(content, "config.json", false)
+    }
+
     fn minimal_config(extra: &str) -> String {
         format!(
             r#"{{
                 "api_token": "test-token",
-                "account_id": "11111111111111111111111111111111",
                 "zone_id": "22222222222222222222222222222222",
                 "domains": ["example.com"],
                 {extra}
@@ -508,9 +606,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_minimal_config_with_defaults() {
-        let config = parse_config_content(&minimal_config(""), false).unwrap();
+    fn parses_minimal_dns_config_without_account_id() {
+        let config = parse(&minimal_config("")).unwrap();
         assert_eq!(config.auth.0, "test-token");
+        assert_eq!(config.account_id, None);
+        assert_eq!(
+            config.zone_id.as_deref(),
+            Some("22222222222222222222222222222222")
+        );
         assert_eq!(config.domains[&IpType::V4], ["example.com"]);
         assert!(!config.domains.contains_key(&IpType::V6));
         assert!(
@@ -520,22 +623,58 @@ mod tests {
     }
 
     #[test]
+    fn parses_waf_only_config_without_zone_id() {
+        let config = parse(
+            r#"{
+                "api_token": "test-token",
+                "account_id": "11111111111111111111111111111111",
+                "waf_lists": ["allow_list"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.zone_id, None);
+        assert_eq!(config.waf_lists.len(), 1);
+        assert!(config.domains.is_empty());
+    }
+
+    #[test]
+    fn requires_zone_id_for_domains_and_account_id_for_waf_lists() {
+        let missing_zone = parse(
+            r#"{
+                "api_token": "test-token",
+                "domains": ["example.com"]
+            }"#,
+        )
+        .err()
+        .unwrap();
+        assert!(missing_zone.contains("zone_id is required"));
+
+        let missing_account = parse(
+            r#"{
+                "api_token": "test-token",
+                "waf_lists": ["allow_list"]
+            }"#,
+        )
+        .err()
+        .unwrap();
+        assert!(missing_account.contains("account_id is required"));
+    }
+
+    #[test]
     fn example_config_is_valid() {
-        parse_config_content(include_str!("../config-example.json"), false).unwrap();
+        parse(include_str!("../config-example.json")).unwrap();
     }
 
     #[test]
     fn separates_ip_specific_domains() {
-        let config = parse_config_content(
+        let config = parse(
             r#"{
                 "api_token": "test-token",
-                "account_id": "11111111111111111111111111111111",
                 "zone_id": "22222222222222222222222222222222",
                 "ipv4_domains": ["v4.example.com"],
                 "ipv6_domains": ["v6.example.com"],
                 "ipv6_provider": "cloudflare.trace"
             }"#,
-            false,
         )
         .unwrap();
         assert_eq!(config.domains[&IpType::V4], ["v4.example.com"]);
@@ -543,11 +682,47 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_and_deduplicates_idn_domains() {
-        let config = parse_config_content(
-            &minimal_config(r#""ipv4_domains": ["例子.COM", "xn--fsqu00a.com"],"#),
-            false,
+    fn rejects_family_domains_when_provider_is_disabled() {
+        let v6_error = parse(&minimal_config(r#""ipv6_domains": ["v6.example.com"],"#))
+            .err()
+            .unwrap();
+        assert!(v6_error.contains("ipv6_domains"));
+
+        let v4_error = parse(
+            r#"{
+                "api_token": "test-token",
+                "zone_id": "22222222222222222222222222222222",
+                "ipv4_provider": "none",
+                "ipv6_provider": "cloudflare.trace",
+                "ipv4_domains": ["v4.example.com"]
+            }"#,
         )
+        .err()
+        .unwrap();
+        assert!(v4_error.contains("ipv4_domains"));
+    }
+
+    #[test]
+    fn rejects_waf_lists_when_all_providers_are_disabled() {
+        let error = parse(
+            r#"{
+                "api_token": "test-token",
+                "account_id": "11111111111111111111111111111111",
+                "ipv4_provider": "none",
+                "ipv6_provider": "none",
+                "waf_lists": ["allow_list"]
+            }"#,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("No IP provider enabled"));
+    }
+
+    #[test]
+    fn normalizes_and_deduplicates_idn_domains() {
+        let config = parse(&minimal_config(
+            r#""ipv4_domains": ["例子.COM", "xn--fsqu00a.com"],"#,
+        ))
         .unwrap();
         assert_eq!(
             config.domains[&IpType::V4],
@@ -557,12 +732,9 @@ mod tests {
 
     #[test]
     fn rejects_mismatched_waf_managed_comment() {
-        let error = parse_config_content(
-            &minimal_config(
-                r#""waf_list_item_comment": "ipflare", "managed_waf_list_items_comment_regex": "^other$","#,
-            ),
-            false,
-        )
+        let error = parse(&minimal_config(
+            r#""waf_list_item_comment": "ipflare", "managed_waf_list_items_comment_regex": "^other$","#,
+        ))
         .err()
         .unwrap();
         assert!(error.contains("waf_list_item_comment"));
@@ -571,18 +743,17 @@ mod tests {
     #[test]
     fn rejects_missing_comments_when_managed_regex_requires_them() {
         let dns = minimal_config(r#""managed_records_comment_regex": "^ipflare$","#);
-        let error = parse_config_content(&dns, false).err().unwrap();
+        let error = parse(&dns).err().unwrap();
         assert!(error.contains("record_comment"));
 
         let waf = minimal_config(r#""managed_waf_list_items_comment_regex": "^ipflare$","#);
-        let error = parse_config_content(&waf, false).err().unwrap();
+        let error = parse(&waf).err().unwrap();
         assert!(error.contains("waf_list_item_comment"));
     }
 
     #[test]
     fn disabled_provider_removes_that_address_family() {
-        let config =
-            parse_config_content(&minimal_config(r#""ipv6_provider": "none","#), false).unwrap();
+        let config = parse(&minimal_config(r#""ipv6_provider": "none","#)).unwrap();
         assert!(config.domains.contains_key(&IpType::V4));
         assert!(!config.domains.contains_key(&IpType::V6));
         assert!(!config.providers.contains_key(&IpType::V6));
@@ -590,24 +761,21 @@ mod tests {
 
     #[test]
     fn parses_instance_name() {
-        let config = parse_config_content(&minimal_config(r#""name": " home ","#), false).unwrap();
+        let config = parse(&minimal_config(r#""name": " home ","#)).unwrap();
         assert_eq!(config.name.as_deref(), Some("home"));
-        let config = parse_config_content(&minimal_config(""), false).unwrap();
+        let config = parse(&minimal_config("")).unwrap();
         assert_eq!(config.name, None);
     }
 
     #[test]
     fn parses_telegram_notification() {
-        let config = parse_config_content(
-            &minimal_config(
-                r#""telegram": {
-                       "bot_token": "bot-token",
-                       "chat_id": "-100123"
-                   },
-                "#,
-            ),
-            false,
-        )
+        let config = parse(&minimal_config(
+            r#""telegram": {
+                   "bot_token": "bot-token",
+                   "chat_id": "-100123"
+               },
+            "#,
+        ))
         .unwrap();
         let telegram = config.telegram.unwrap();
         assert_eq!(telegram.bot_token, "bot-token");
@@ -616,10 +784,9 @@ mod tests {
 
     #[test]
     fn parses_bark_notification_with_defaults() {
-        let config = parse_config_content(
-            &minimal_config(r#""bark": { "device_key": "  test-key  " },"#),
-            false,
-        )
+        let config = parse(&minimal_config(
+            r#""bark": { "device_key": "  test-key  " },"#,
+        ))
         .unwrap();
         let bark = config.bark.unwrap();
         assert_eq!(bark.device_key, "test-key");
@@ -627,75 +794,107 @@ mod tests {
         assert_eq!(bark.group, None);
     }
 
-    /// A blank server is as good as an omitted one, so a half-filled
-    /// configuration still reaches the public server.
     #[test]
     fn blank_bark_server_falls_back_to_the_default() {
-        let config = parse_config_content(
-            &minimal_config(r#""bark": { "device_key": "test-key", "server": "  " },"#),
-            false,
-        )
+        let config = parse(&minimal_config(
+            r#""bark": { "device_key": "test-key", "server": "  " },"#,
+        ))
         .unwrap();
         assert_eq!(config.bark.unwrap().server, "https://api.day.app");
     }
 
     #[test]
     fn parses_self_hosted_bark_server_and_group() {
-        let config = parse_config_content(
-            &minimal_config(
-                r#""bark": {
-                       "device_key": "test-key",
-                       "server": "https://bark.example.com",
-                       "group": " ipflare "
-                   },
-                "#,
-            ),
-            false,
-        )
+        let config = parse(&minimal_config(
+            r#""bark": {
+                   "device_key": "test-key",
+                   "server": "https://bark.example.com",
+                   "group": " ipflare "
+               },
+            "#,
+        ))
         .unwrap();
         let bark = config.bark.unwrap();
         assert_eq!(bark.server, "https://bark.example.com");
         assert_eq!(bark.group.as_deref(), Some("ipflare"));
     }
 
-    /// Both channels can be enabled at the same time.
     #[test]
-    fn parses_telegram_and_bark_together() {
-        let config = parse_config_content(
-            &minimal_config(
-                r#""telegram": { "bot_token": "bot-token", "chat_id": "1" },
-                  "bark": { "device_key": "test-key" },"#,
-            ),
-            false,
-        )
+    fn parses_webhook_notification() {
+        let config = parse(&minimal_config(
+            r#""webhook": {
+                   "url": "https://hooks.example.com/ipflare",
+                   "headers": {
+                       "Authorization": "Bearer secret"
+                   }
+               },
+            "#,
+        ))
+        .unwrap();
+        let webhook = config.webhook.unwrap();
+        assert_eq!(webhook.url, "https://hooks.example.com/ipflare");
+        assert_eq!(webhook.headers["Authorization"], "Bearer secret");
+    }
+
+    #[test]
+    fn rejects_invalid_webhook_config() {
+        assert!(
+            parse(&minimal_config(
+                r#""webhook": { "url": "ftp://example.com" },"#
+            ))
+            .err()
+            .unwrap()
+            .contains("webhook.url")
+        );
+        assert!(
+            parse(&minimal_config(r#""webhook": { "url": " " },"#))
+                .err()
+                .unwrap()
+                .contains("webhook.url")
+        );
+        assert!(
+            parse(&minimal_config(
+                r#""webhook": { "url": "https://example.com", "headers": { "bad header": "v" } },"#
+            ))
+            .err()
+            .unwrap()
+            .contains("Invalid webhook header name")
+        );
+    }
+
+    #[test]
+    fn parses_all_notification_channels_together() {
+        let config = parse(&minimal_config(
+            r#""telegram": { "bot_token": "bot-token", "chat_id": "1" },
+              "bark": { "device_key": "test-key" },
+              "webhook": { "url": "https://hooks.example.com/ip" },"#,
+        ))
         .unwrap();
         assert!(config.telegram.is_some());
         assert!(config.bark.is_some());
+        assert!(config.webhook.is_some());
     }
 
     #[test]
     fn rejects_empty_bark_device_key() {
-        let error =
-            parse_config_content(&minimal_config(r#""bark": { "device_key": " " },"#), false)
-                .err()
-                .unwrap();
+        let error = parse(&minimal_config(r#""bark": { "device_key": " " },"#))
+            .err()
+            .unwrap();
         assert!(error.contains("bark.device_key"));
     }
 
     #[test]
     fn rejects_invalid_bark_server() {
-        let error = parse_config_content(
-            &minimal_config(r#""bark": { "device_key": "key", "server": "ftp://example.com" },"#),
-            false,
-        )
+        let error = parse(&minimal_config(
+            r#""bark": { "device_key": "key", "server": "ftp://example.com" },"#,
+        ))
         .err()
         .unwrap();
         assert!(error.contains("bark.server"));
 
-        let error = parse_config_content(
-            &minimal_config(r#""bark": { "device_key": "key", "server": "not-a-url" },"#),
-            false,
-        )
+        let error = parse(&minimal_config(
+            r#""bark": { "device_key": "key", "server": "not-a-url" },"#,
+        ))
         .err()
         .unwrap();
         assert!(error.contains("Invalid bark.server"));
@@ -703,15 +902,13 @@ mod tests {
 
     #[test]
     fn rejects_invalid_fields() {
-        let error = parse_config_content(
+        let error = parse(
             r#"{
                 "api_token": "test-token",
-                "account_id": "11111111111111111111111111111111",
                 "zone_id": "22222222222222222222222222222222",
                 "domains": ["example.com"],
                 "unsupported": true
             }"#,
-            false,
         )
         .err()
         .unwrap();
@@ -720,7 +917,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_schedule() {
-        let error = parse_config_content(&minimal_config(r#""schedule": "*/5 * * * *","#), false)
+        let error = parse(&minimal_config(r#""schedule": "*/5 * * * *","#))
             .err()
             .unwrap();
         assert!(error.contains("Invalid schedule"));
@@ -728,7 +925,7 @@ mod tests {
 
     #[test]
     fn rejects_zero_interval() {
-        let error = parse_config_content(&minimal_config(r#""schedule": "@every 0s","#), false)
+        let error = parse(&minimal_config(r#""schedule": "@every 0s","#))
             .err()
             .unwrap();
         assert!(error.contains("greater than zero"));
@@ -736,10 +933,9 @@ mod tests {
 
     #[test]
     fn rejects_once_with_delete_on_stop() {
-        let error = parse_config_content(
-            &minimal_config(r#""schedule": "@once", "delete_on_stop": true,"#),
-            false,
-        )
+        let error = parse(&minimal_config(
+            r#""schedule": "@once", "delete_on_stop": true,"#,
+        ))
         .err()
         .unwrap();
         assert!(error.contains("delete_on_stop"));
@@ -747,7 +943,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_provider() {
-        let error = parse_config_content(&minimal_config(r#""ipv4_provider": "unknown","#), false)
+        let error = parse(&minimal_config(r#""ipv4_provider": "unknown","#))
             .err()
             .unwrap();
         assert!(error.contains("Invalid ipv4_provider"));
@@ -755,13 +951,11 @@ mod tests {
 
     #[test]
     fn rejects_empty_targets() {
-        let error = parse_config_content(
+        let error = parse(
             r#"{
                 "api_token":"test-token",
-                "account_id":"11111111111111111111111111111111",
                 "zone_id":"22222222222222222222222222222222"
             }"#,
-            false,
         )
         .err()
         .unwrap();
@@ -770,14 +964,12 @@ mod tests {
 
     #[test]
     fn rejects_invalid_cloudflare_ids() {
-        let error = parse_config_content(
+        let error = parse(
             r#"{
                 "api_token": "test-token",
-                "account_id": "11111111111111111111111111111111",
                 "zone_id": "not-a-zone-id",
                 "domains": ["example.com"]
             }"#,
-            false,
         )
         .err()
         .unwrap();

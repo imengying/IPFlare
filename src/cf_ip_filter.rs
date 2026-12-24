@@ -1,4 +1,5 @@
 use crate::pp::PP;
+use crate::provider::IpType;
 use reqwest::Client;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -54,65 +55,71 @@ pub struct CloudflareIpFilter {
 }
 
 impl CloudflareIpFilter {
-    /// Fetch Cloudflare IP ranges from their published URLs and parse them.
-    pub async fn fetch(client: &Client, timeout: Duration, ppfmt: &PP) -> Option<Self> {
+    /// Fetch Cloudflare IP ranges for one address family from `url`.
+    async fn fetch_url(
+        client: &Client,
+        url: &str,
+        ip_type: IpType,
+        timeout: Duration,
+        ppfmt: &PP,
+    ) -> Option<Self> {
+        let resp = match client.get(url).timeout(timeout).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                ppfmt.warningf(&format!(
+                    "Failed to fetch Cloudflare {} IP ranges from {url}: {e}",
+                    ip_type.describe()
+                ));
+                return None;
+            }
+        };
+
+        if !resp.status().is_success() {
+            ppfmt.warningf(&format!(
+                "Failed to fetch Cloudflare {} IP ranges from {url}: HTTP {}",
+                ip_type.describe(),
+                resp.status()
+            ));
+            return None;
+        }
+
+        let body = match resp.text().await {
+            Ok(body) => body,
+            Err(e) => {
+                ppfmt.warningf(&format!(
+                    "Failed to read Cloudflare {} IP ranges from {url}: {e}",
+                    ip_type.describe()
+                ));
+                return None;
+            }
+        };
+
         let mut ranges = Vec::new();
-
-        let (v4_result, v6_result) = tokio::join!(
-            client.get(CF_IPV4_URL).timeout(timeout).send(),
-            client.get(CF_IPV6_URL).timeout(timeout).send(),
-        );
-
-        for (url, result) in [(CF_IPV4_URL, v4_result), (CF_IPV6_URL, v6_result)] {
-            match result {
-                Ok(resp) if resp.status().is_success() => match resp.text().await {
-                    Ok(body) => {
-                        for line in body.lines() {
-                            let line = line.trim();
-                            if line.is_empty() {
-                                continue;
-                            }
-                            match CidrRange::parse(line) {
-                                Some(range) => ranges.push(range),
-                                None => {
-                                    ppfmt.warningf(&format!(
-                                        "Failed to parse Cloudflare IP range '{line}'"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        ppfmt.warningf(&format!(
-                            "Failed to read Cloudflare IP ranges from {url}: {e}"
-                        ));
-                        return None;
-                    }
-                },
-                Ok(resp) => {
-                    ppfmt.warningf(&format!(
-                        "Failed to fetch Cloudflare IP ranges from {url}: HTTP {}",
-                        resp.status()
-                    ));
-                    return None;
-                }
-                Err(e) => {
-                    ppfmt.warningf(&format!(
-                        "Failed to fetch Cloudflare IP ranges from {url}: {e}"
-                    ));
-                    return None;
+        for line in body.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match CidrRange::parse(line) {
+                Some(range) => ranges.push(range),
+                None => {
+                    ppfmt.warningf(&format!("Failed to parse Cloudflare IP range '{line}'"));
                 }
             }
         }
 
         if ranges.is_empty() {
-            ppfmt.warningf("No Cloudflare IP ranges loaded; skipping filter");
+            ppfmt.warningf(&format!(
+                "No Cloudflare {} IP ranges loaded from {url}",
+                ip_type.describe()
+            ));
             return None;
         }
 
         ppfmt.infof(&format!(
-            "Loaded {} Cloudflare IP ranges for filtering",
-            ranges.len()
+            "Loaded {} Cloudflare {} IP ranges for filtering",
+            ranges.len(),
+            ip_type.describe()
         ));
 
         Some(Self { ranges })
@@ -146,55 +153,104 @@ impl CloudflareIpFilter {
 
 const CF_RANGE_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Cached wrapper around [`CloudflareIpFilter`].
-///
-/// Fetches once, then re-uses the cached ranges for [`CF_RANGE_REFRESH`].
-/// If a refresh fails, the previously cached ranges are kept.
-pub struct CachedCloudflareFilter {
+struct CachedFamilyFilter {
+    ip_type: IpType,
+    url: String,
     filter: Option<CloudflareIpFilter>,
     fetched_at: Option<Instant>,
 }
 
-impl CachedCloudflareFilter {
-    pub fn new() -> Self {
+impl CachedFamilyFilter {
+    fn new(ip_type: IpType, url: impl Into<String>) -> Self {
         Self {
+            ip_type,
+            url: url.into(),
             filter: None,
             fetched_at: None,
         }
     }
 
-    /// Return a reference to the current filter, refreshing if stale or absent.
-    pub async fn get(
-        &mut self,
-        client: &Client,
-        timeout: Duration,
-        ppfmt: &PP,
-    ) -> Option<&CloudflareIpFilter> {
+    async fn refresh(&mut self, client: &Client, timeout: Duration, ppfmt: &PP) {
         let stale = match self.fetched_at {
             Some(t) => t.elapsed() >= CF_RANGE_REFRESH,
             None => true,
         };
+        if !stale {
+            return;
+        }
 
-        if stale {
-            match CloudflareIpFilter::fetch(client, timeout, ppfmt).await {
-                Some(new_filter) => {
-                    self.filter = Some(new_filter);
-                    self.fetched_at = Some(Instant::now());
-                }
-                None => {
-                    if self.filter.is_some() {
-                        ppfmt.warningf(
-                            "Failed to refresh Cloudflare IP ranges; using cached version",
-                        );
-                        // Keep using cached filter, but don't update fetched_at
-                        // so we retry next cycle.
-                    }
-                    // If no cached filter exists, return None (caller handles fail-safe).
+        match CloudflareIpFilter::fetch_url(client, &self.url, self.ip_type, timeout, ppfmt).await {
+            Some(new_filter) => {
+                self.filter = Some(new_filter);
+                self.fetched_at = Some(Instant::now());
+            }
+            None => {
+                if self.filter.is_some() {
+                    ppfmt.warningf(&format!(
+                        "Failed to refresh Cloudflare {} IP ranges; using cached version",
+                        self.ip_type.describe()
+                    ));
+                    // Keep using cached filter, but don't update fetched_at so we retry next cycle.
                 }
             }
         }
+    }
+}
 
-        self.filter.as_ref()
+/// Per-family cached wrapper around [`CloudflareIpFilter`].
+///
+/// IPv4 and IPv6 ranges are fetched and cached independently so a transient
+/// failure on one endpoint does not block updates for the other address family,
+/// while still failing closed for the family whose ranges could not be loaded.
+pub struct CachedCloudflareFilter {
+    v4: CachedFamilyFilter,
+    v6: CachedFamilyFilter,
+}
+
+impl CachedCloudflareFilter {
+    pub fn new() -> Self {
+        Self {
+            v4: CachedFamilyFilter::new(IpType::V4, CF_IPV4_URL),
+            v6: CachedFamilyFilter::new(IpType::V6, CF_IPV6_URL),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_urls(v4_url: impl Into<String>, v6_url: impl Into<String>) -> Self {
+        Self {
+            v4: CachedFamilyFilter::new(IpType::V4, v4_url),
+            v6: CachedFamilyFilter::new(IpType::V6, v6_url),
+        }
+    }
+
+    /// Refresh cached ranges for the requested address families concurrently.
+    pub async fn refresh_for(
+        &mut self,
+        need_v4: bool,
+        need_v6: bool,
+        client: &Client,
+        timeout: Duration,
+        ppfmt: &PP,
+    ) {
+        let v4_fut = async {
+            if need_v4 {
+                self.v4.refresh(client, timeout, ppfmt).await;
+            }
+        };
+        let v6_fut = async {
+            if need_v6 {
+                self.v6.refresh(client, timeout, ppfmt).await;
+            }
+        };
+        tokio::join!(v4_fut, v6_fut);
+    }
+
+    /// Return the currently cached filter for `ip_type`, if available.
+    pub fn filter_for(&self, ip_type: IpType) -> Option<&CloudflareIpFilter> {
+        match ip_type {
+            IpType::V4 => self.v4.filter.as_ref(),
+            IpType::V6 => self.v6.filter.as_ref(),
+        }
     }
 }
 
@@ -202,6 +258,8 @@ impl CachedCloudflareFilter {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const SAMPLE_RANGES: &str = "\
 173.245.48.0/20
@@ -212,18 +270,13 @@ mod tests {
 2606:4700::/32
 ";
 
-    /// Cloudflare addresses are matched across both families, and unrelated
-    /// addresses are left alone — this is what decides whether a detected IP is
-    /// rejected as an Anycast address.
     #[test]
     fn test_matches_only_cloudflare_addresses() {
         let filter = CloudflareIpFilter::from_lines(SAMPLE_RANGES).unwrap();
 
-        // 104.16.0.1 is inside 104.16.0.0/13; 2606:4700::1 inside 2606:4700::/32.
         assert!(filter.contains(&IpAddr::V4(Ipv4Addr::new(104, 16, 0, 1))));
         assert!(filter.contains(&IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1))));
 
-        // Documentation addresses belong to nobody and must not match.
         assert!(!filter.contains(&IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))));
         assert!(!filter.contains(&IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))));
     }
@@ -237,11 +290,8 @@ mod tests {
     #[test]
     fn test_edge_of_range() {
         let filter = CloudflareIpFilter::from_lines("104.16.0.0/13").unwrap();
-        // First IP in range
         assert!(filter.contains(&IpAddr::V4(Ipv4Addr::new(104, 16, 0, 0))));
-        // Last IP in range (104.23.255.255)
         assert!(filter.contains(&IpAddr::V4(Ipv4Addr::new(104, 23, 255, 255))));
-        // Just outside range (104.24.0.0)
         assert!(!filter.contains(&IpAddr::V4(Ipv4Addr::new(104, 24, 0, 0))));
     }
 
@@ -259,9 +309,73 @@ mod tests {
         assert!(!filter.contains(&ip));
     }
 
-    /// All real Cloudflare ranges as of 2026-03. Verifies every range parses
-    /// and that the first and last IP in each range is matched while the
-    /// address just past the end is not.
+    /// A failing IPv6 range endpoint must not block IPv4 range loading, and
+    /// unrequested families must not trigger HTTP fetches at all.
+    #[tokio::test]
+    async fn test_cached_filter_isolates_v4_and_v6_fetches() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ips-v4"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("104.16.0.0/13\n"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ips-v6"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut cache = CachedCloudflareFilter::with_urls(
+            format!("{}/ips-v4", server.uri()),
+            format!("{}/ips-v6", server.uri()),
+        );
+        let client = crate::test_client();
+        let ppfmt = PP::new(true);
+
+        cache
+            .refresh_for(true, true, &client, Duration::from_secs(5), &ppfmt)
+            .await;
+
+        assert!(
+            cache
+                .filter_for(IpType::V4)
+                .unwrap()
+                .contains(&"104.16.0.1".parse().unwrap())
+        );
+        assert!(cache.filter_for(IpType::V6).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_cached_filter_skips_unrequested_family() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ips-v4"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("104.16.0.0/13\n"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ips-v6"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("2606:4700::/32\n"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut cache = CachedCloudflareFilter::with_urls(
+            format!("{}/ips-v4", server.uri()),
+            format!("{}/ips-v6", server.uri()),
+        );
+        let client = crate::test_client();
+        cache
+            .refresh_for(true, false, &client, Duration::from_secs(5), &PP::new(true))
+            .await;
+
+        assert!(cache.filter_for(IpType::V4).is_some());
+        assert!(cache.filter_for(IpType::V6).is_none());
+    }
+
     const ALL_CF_RANGES: &str = "\
 173.245.48.0/20
 103.21.244.0/22
@@ -287,7 +401,6 @@ mod tests {
 2c0f:f248::/32
 ";
 
-    /// For a /N IPv4 range starting at `base`, return (first, last, just_outside).
     fn v4_range_bounds(a: u8, b: u8, c: u8, d: u8, prefix: u8) -> (Ipv4Addr, Ipv4Addr, Ipv4Addr) {
         let base = u32::from(Ipv4Addr::new(a, b, c, d));
         let size = 1u32 << (32 - prefix);
@@ -299,8 +412,6 @@ mod tests {
 
     #[test]
     fn test_all_real_ipv4_ranges_match() {
-        // Test each range individually so adjacent ranges (e.g. 104.16.0.0/13
-        // and 104.24.0.0/14) don't cause false failures on boundary checks.
         let ranges: &[(u8, u8, u8, u8, u8)] = &[
             (173, 245, 48, 0, 20),
             (103, 21, 244, 0, 22),
@@ -342,7 +453,6 @@ mod tests {
     fn test_all_real_ipv6_ranges_match() {
         let filter = CloudflareIpFilter::from_lines(ALL_CF_RANGES).unwrap();
 
-        // (base high 16-bit segment, prefix len)
         let ranges: &[(u16, u16, u8)] = &[
             (0x2400, 0xcb00, 32),
             (0x2606, 0x4700, 32),
