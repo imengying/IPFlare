@@ -45,7 +45,9 @@ ensure_temp_dir() {
 
 ensure_tty() {
     if [ "${tty_open}" = false ]; then
-        [ -r /dev/tty ] && [ -w /dev/tty ] || fail "此操作需要交互终端"
+        if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+            fail "此操作需要交互终端"
+        fi
         exec 3<>/dev/tty
         tty_open=true
     fi
@@ -241,7 +243,7 @@ parse_domains_json() {
 
 validate_interval() {
     interval_value="$1"
-    interval_unit="${interval_value#${interval_value%?}}"
+    interval_unit="${interval_value#"${interval_value%?}"}"
     interval_number="${interval_value%?}"
     case "${interval_unit}" in
         s | m | h) ;;
