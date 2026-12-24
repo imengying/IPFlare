@@ -5,12 +5,14 @@ readonly repository="imengying/IPFlare"
 readonly config_dir="/etc/ipflare"
 readonly binary_path="${config_dir}/ipflare"
 readonly config_path="${config_dir}/config.json"
+readonly config_backup_path="${config_dir}/config.json.bak"
 readonly systemd_service_name="ipflare.service"
 readonly systemd_service_path="/etc/systemd/system/${systemd_service_name}"
 readonly openrc_service_name="ipflare"
 readonly openrc_service_path="/etc/init.d/${openrc_service_name}"
 
 temp_dir=""
+temp_binary=""
 tty_open=false
 tty_echo_disabled=false
 init_system=""
@@ -20,6 +22,9 @@ downloader=""
 cleanup() {
     if [ "${tty_echo_disabled}" = true ]; then
         stty echo <&3 2>/dev/null || true
+    fi
+    if [ -n "${temp_binary}" ] && [ -e "${temp_binary}" ]; then
+        rm -f "${temp_binary}"
     fi
     if [ -n "${temp_dir}" ] && [ -d "${temp_dir}" ]; then
         rm -rf "${temp_dir}"
@@ -84,6 +89,28 @@ download_file() {
         wget) wget -O "${download_destination}" "${download_url}" ;;
         *) fail "未选择下载工具" ;;
     esac
+}
+
+verify_checksum() {
+    checksum_file="$1"
+    target_file="$2"
+    asset_name="$3"
+
+    expected_hash="$(awk -v name="${asset_name}" '
+        {
+            file = $2
+            sub(/^\*/, "", file)
+            if (file == name) {
+                print tolower($1)
+                exit
+            }
+        }
+    ' "${checksum_file}")"
+    [ -n "${expected_hash}" ] || fail "SHA256SUMS 中未找到 ${asset_name} 的校验值"
+
+    actual_hash="$(sha256sum "${target_file}" | awk '{ print tolower($1) }')"
+    [ "${actual_hash}" = "${expected_hash}" ] \
+        || fail "${asset_name} 校验失败（期望 ${expected_hash}，实际 ${actual_hash}）"
 }
 
 prompt_value() {
@@ -157,18 +184,59 @@ validate_id() {
     esac
 }
 
+validate_json_string() {
+    case "$1" in
+        *\"* | *\\* | *[[:cntrl:]]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Validate a single domain (including wildcards and Unicode IDN labels).
 validate_domain() {
-    printf '%s\n' "$1" | awk -F. '
-        NF < 2 { exit 1 }
+    domain_entry="$1"
+    validate_json_string "${domain_entry}" || return 1
+    case "${domain_entry}" in
+        *[[:space:]]*) return 1 ;;
+    esac
+    printf '%s\n' "${domain_entry}" | awk -F. '
         {
+            sub(/\.$/, "")
+            if (NF < 2) exit 1
             for (i = 1; i <= NF; i++) {
                 label = $i
                 if (i == 1 && label == "*") continue
-                if (length(label) < 1 || length(label) > 63) exit 1
-                if (label !~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/) exit 1
+                if (length(label) < 1) exit 1
+                if (index(label, "*") > 0) exit 1
+                if (substr(label, 1, 1) == "-" || substr(label, length(label), 1) == "-") exit 1
             }
         }
     '
+}
+
+parse_domains_json() {
+    raw_domains="$1"
+    domains_json=""
+    old_ifs="${IFS}"
+    IFS=','
+    set -f
+    # shellcheck disable=SC2086
+    set -- ${raw_domains}
+    set +f
+    IFS="${old_ifs}"
+
+    for entry in "$@"; do
+        entry="$(printf '%s' "${entry}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        [ -n "${entry}" ] || continue
+        validate_domain "${entry}" || return 1
+        if [ -n "${domains_json}" ]; then
+            domains_json="${domains_json}, \"${entry}\""
+        else
+            domains_json="\"${entry}\""
+        fi
+    done
+
+    [ -n "${domains_json}" ] || return 1
+    domains_json="[${domains_json}]"
 }
 
 validate_interval() {
@@ -185,6 +253,18 @@ validate_interval() {
     esac
 }
 
+validate_http_url() {
+    case "$1" in
+        https://* | http://*) ;;
+        *) return 1 ;;
+    esac
+    validate_json_string "$1" || return 1
+    case "$1" in
+        *[[:space:]]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 configure() {
     ensure_tty
     ensure_temp_dir
@@ -197,13 +277,6 @@ configure() {
     esac
 
     while true; do
-        prompt_value 'Cloudflare Account ID'
-        account_id="${prompt_result}"
-        validate_id "${account_id}" && break
-        printf 'Account ID 必须是 32 位十六进制字符串。\n' >&3
-    done
-
-    while true; do
         prompt_value 'Cloudflare Zone ID'
         zone_id="${prompt_result}"
         validate_id "${zone_id}" && break
@@ -211,10 +284,11 @@ configure() {
     done
 
     while true; do
-        prompt_value '需要更新的完整域名'
-        domain="${prompt_result}"
-        validate_domain "${domain}" && break
-        printf '请输入有效域名，例如 home.example.com。\n' >&3
+        prompt_value '需要更新的完整域名（多个域名用逗号分隔）'
+        if parse_domains_json "${prompt_result}"; then
+            break
+        fi
+        printf '请输入有效域名，例如 home.example.com 或 a.example.com,b.example.com。\n' >&3
     done
 
     ipv4_provider="none"
@@ -237,11 +311,11 @@ configure() {
 
     interval="5m"
     proxied="false"
+    account_id_json=""
     waf_lists_json="[]"
     telegram_json="null"
     bark_json="null"
-    # Omitted entirely when unset: `name` is Option<String> with serde default,
-    # so an absent key is the same as no name.
+    webhook_json="null"
     name_json=""
     if confirm "配置其他选项（代理、更新间隔、WAF、通知）" no; then
         if confirm "启用 Cloudflare 代理" no; then
@@ -261,6 +335,14 @@ configure() {
             case "${waf_list_name}" in
                 *[!a-z0-9_]*) fail "WAF 列表名只能包含小写字母、数字和下划线" ;;
             esac
+            while true; do
+                prompt_value 'Cloudflare Account ID（WAF 列表必需）'
+                account_id="${prompt_result}"
+                validate_id "${account_id}" && break
+                printf 'Account ID 必须是 32 位十六进制字符串。\n' >&3
+            done
+            account_id="$(printf '%s' "${account_id}" | tr '[:upper:]' '[:lower:]')"
+            account_id_json="  \"account_id\": \"${account_id}\","
             waf_lists_json="[\"${waf_list_name}\"]"
         fi
 
@@ -297,43 +379,45 @@ configure() {
             esac
             prompt_default 'Bark 服务器地址' 'https://api.day.app'
             bark_server="${prompt_result}"
-            # Only characters that are safe both in a URL and inside JSON.
-            case "${bark_server}" in
-                https://* | http://*) ;;
-                *) fail "Bark 服务器地址必须以 http:// 或 https:// 开头" ;;
-            esac
-            case "${bark_server}" in
-                *[!A-Za-z0-9:/._-]*) fail "Bark 服务器地址包含不支持的字符" ;;
-            esac
-            bark_json="{\"device_key\":\"${bark_device_key}\",\"server\":\"${bark_server}\"}"
+            validate_http_url "${bark_server}" \
+                || fail "Bark 服务器地址必须是有效的 http:// 或 https:// URL"
+            printf 'Bark 分组名称（可留空）: ' >&3
+            IFS= read -r bark_group <&3 || fail "无法读取终端输入"
+            if [ -n "${bark_group}" ]; then
+                validate_json_string "${bark_group}" || fail "Bark 分组名称不能包含引号、反斜杠或控制字符"
+                bark_json="{\"device_key\":\"${bark_device_key}\",\"server\":\"${bark_server}\",\"group\":\"${bark_group}\"}"
+            else
+                bark_json="{\"device_key\":\"${bark_device_key}\",\"server\":\"${bark_server}\"}"
+            fi
+        fi
+
+        if confirm "启用 Webhook 通知" no; then
+            notification_enabled=true
+            prompt_value 'Webhook URL'
+            webhook_url="${prompt_result}"
+            validate_http_url "${webhook_url}" \
+                || fail "Webhook URL 必须是有效的 http:// 或 https:// URL"
+            webhook_json="{\"url\":\"${webhook_url}\"}"
         fi
 
         if [ "${notification_enabled}" = true ]; then
-            # Only useful alongside notifications: it prefixes the summary line
-            # so several instances sharing one account can be told apart.
             printf '实例名称（可留空，多实例共用一个账号时用于区分）: ' >&3
             IFS= read -r instance_name <&3 || fail "无法读取终端输入"
             if [ -n "${instance_name}" ]; then
-                case "${instance_name}" in
-                    *\"* | *\\*) fail "实例名称不能包含引号或反斜杠" ;;
-                esac
+                validate_json_string "${instance_name}" || fail "实例名称不能包含引号、反斜杠或控制字符"
                 name_json="  \"name\": \"${instance_name}\","
             fi
         fi
     fi
 
-    account_id="$(printf '%s' "${account_id}" | tr '[:upper:]' '[:lower:]')"
     zone_id="$(printf '%s' "${zone_id}" | tr '[:upper:]' '[:lower:]')"
-    domain="$(printf '%s' "${domain}" | tr '[:upper:]' '[:lower:]')"
-    # name_json is blank when no instance name was given; the sed drops the
-    # resulting empty line so the file stays tidy either way.
     cat <<JSON | sed '/^[[:space:]]*$/d' >"${temp_dir}/config.json"
 {
 ${name_json}
   "api_token": "${api_token}",
-  "account_id": "${account_id}",
+${account_id_json}
   "zone_id": "${zone_id}",
-  "domains": ["${domain}"],
+  "domains": ${domains_json},
   "ipv4_provider": "${ipv4_provider}",
   "ipv6_provider": "${ipv6_provider}",
   "waf_lists": ${waf_lists_json},
@@ -341,10 +425,15 @@ ${name_json}
   "proxied": ${proxied},
   "record_comment": "ipflare",
   "telegram": ${telegram_json},
-  "bark": ${bark_json}
+  "bark": ${bark_json},
+  "webhook": ${webhook_json}
 }
 JSON
     install -d -m 0700 "${config_dir}"
+    if [ -f "${config_path}" ]; then
+        install -m 0600 "${config_path}" "${config_backup_path}"
+        echo "已备份原有配置到 ${config_backup_path}。"
+    fi
     install -m 0600 "${temp_dir}/config.json" "${config_path}"
 }
 
@@ -354,13 +443,21 @@ write_service() {
         cat >"${temp_dir}/ipflare.service" <<'UNIT'
 [Unit]
 Description=ipflare
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=/etc/ipflare
-ExecStart=/etc/ipflare/ipflare
+ExecStart=/etc/ipflare/ipflare --config /etc/ipflare/config.json
 Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 
 [Install]
 WantedBy=multi-user.target
@@ -373,6 +470,7 @@ UNIT
 name="ipflare"
 description="Cloudflare dynamic DNS updater"
 command="/etc/ipflare/ipflare"
+command_args="--config /etc/ipflare/config.json"
 directory="/etc/ipflare"
 supervisor="supervise-daemon"
 respawn_delay=5
@@ -482,18 +580,27 @@ resolve_tag() {
                 "https://github.com/${repository}/releases/latest")"
             tag="${release_url##*/}"
         else
-            release_json="$(wget -qO- \
-                "https://api.github.com/repos/${repository}/releases/latest")"
-            tag="$(printf '%s\n' "${release_json}" \
-                | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-                | head -n 1)"
+            redirect_location="$(wget -qS -O /dev/null \
+                "https://github.com/${repository}/releases/latest" 2>&1 \
+                | awk 'tolower($1) == "location:" { loc = $2 } END { gsub(/\r$/, "", loc); print loc }' \
+                || true)"
+            case "${redirect_location}" in
+                */tag/*) tag="${redirect_location##*/}" ;;
+                *)
+                    release_json="$(wget -qO- \
+                        "https://api.github.com/repos/${repository}/releases/latest")"
+                    tag="$(printf '%s\n' "${release_json}" \
+                        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                        | head -n 1)"
+                    ;;
+            esac
         fi
     fi
     validate_tag "${tag}" || fail "无效版本标签: ${tag}"
 }
 
 install_or_update() {
-    require_commands awk chmod head install mktemp rm sed tar tr
+    require_commands chmod mv sha256sum tar
     select_downloader
     ensure_temp_dir
     resolve_platform
@@ -504,11 +611,17 @@ install_or_update() {
 
     echo "正在下载 ${asset}..."
     download_file "${release_base}/${asset}" "${temp_dir}/${asset}"
+    download_file "${release_base}/SHA256SUMS" "${temp_dir}/SHA256SUMS"
+    verify_checksum "${temp_dir}/SHA256SUMS" "${temp_dir}/${asset}" "${asset}"
 
     tar -xzf "${temp_dir}/${asset}" -C "${temp_dir}"
     [ -f "${temp_dir}/ipflare" ] || fail "发布包中没有 ipflare"
     install -d -m 0700 "${config_dir}"
-    install -m 0755 "${temp_dir}/ipflare" "${binary_path}"
+    # Atomically replace via rename to avoid ETXTBSY on BusyBox/Alpine.
+    temp_binary="${config_dir}/.ipflare.tmp.$$"
+    install -m 0755 "${temp_dir}/ipflare" "${temp_binary}"
+    mv -f "${temp_binary}" "${binary_path}"
+    temp_binary=""
 
     if [ ! -f "${config_path}" ]; then
         configure
@@ -551,7 +664,7 @@ uninstall_ipflare() {
 
     if [ -f "${config_path}" ]; then
         if confirm "同时删除 ${config_path}" no; then
-            rm -f "${config_path}"
+            rm -f "${config_path}" "${config_backup_path}"
             rmdir "${config_dir}" 2>/dev/null || true
             echo "程序、服务和配置已删除。"
         else
@@ -634,7 +747,7 @@ esac
 
 [ "$(id -u)" -eq 0 ] || fail "请使用 root 运行一键脚本"
 [ "$#" -le 1 ] || fail "只接受一个命令；运行 install.sh help 查看帮助"
-require_commands awk head id install mktemp rm rmdir stty tr uname
+require_commands awk head id install mktemp rm rmdir sed stty tr uname
 detect_init
 
 action="${1:-}"

@@ -126,6 +126,13 @@ jobs:
           pattern: "*"
           merge-multiple: true
 
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum ipflare-* > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Generate release notes
         shell: bash
         run: |
